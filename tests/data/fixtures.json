@@ -1,0 +1,198 @@
+{
+ "a64_androidrelr.so": {
+  "sha256": "8e184edbe4ae8204f554b1effccb4e2116d930d0115d4b89cf2d8edd5f4f4174",
+  "size": 2672,
+  "machine": "aarch64",
+  "relocations": "Android RELR",
+  "table": 33936,
+  "functions": [
+   17516,
+   17528,
+   17536
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "a64_aps2.so": {
+  "sha256": "00d427113554bb5292c041b5ce2c914d87a8e953025e42fd9739ad4f5f6b0de4",
+  "size": 2616,
+  "machine": "aarch64",
+  "relocations": "APS2 RELA",
+  "table": 33960,
+  "functions": [
+   17540,
+   17552,
+   17560
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "a64_gnurelr.so": {
+  "sha256": "8ec55543004e5eca9754aceb6c33e095397f6a78192fd38f1c17bfa492dd4163",
+  "size": 2640,
+  "machine": "aarch64",
+  "relocations": "RELR",
+  "table": 132240,
+  "functions": [
+   66668,
+   66680,
+   66688
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "a64_plainrela.so": {
+  "sha256": "9070146ca4ddf012f1e1c007fd1123a3f19fb3b5ba1c660c8664bb5424b662b3",
+  "size": 2808,
+  "machine": "aarch64",
+  "relocations": "RELA",
+  "table": 34136,
+  "functions": [
+   17716,
+   17728,
+   17736
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "arm_aps2.so": {
+  "sha256": "a157813d04eb7a3850283400cbfad920e78bd6066f62bd87ae41feb8e1ae34b8",
+  "size": 2120,
+  "machine": "arm",
+  "relocations": "APS2 REL",
+  "table": 9120,
+  "functions": [
+   4880,
+   4900,
+   4916
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "arm_thumb_aps2.so": {
+  "sha256": "35ad9c1f2be89b8ef4bfae180b4662bf93174d1d7358fa5450528b0e47943466",
+  "size": 2024,
+  "machine": "arm",
+  "relocations": "APS2 REL",
+  "table": 9024,
+  "functions": [
+   4832,
+   4842,
+   4850
+  ],
+  "thumb": true,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ },
+ "x64_aps2.so": {
+  "sha256": "2fd898b7ef12b81e81daf2b15053961ea8387d7544e4c73d468335b342bd0204",
+  "size": 2592,
+  "machine": "x86_64",
+  "relocations": "APS2 RELA",
+  "table": 33936,
+  "functions": [
+   17504,
+   17520,
+   17536
+  ],
+  "thumb": false,
+  "entries": [
+   [
+    "add",
+    "(II)I"
+   ],
+   [
+    "echo",
+    "(Ljava/lang/String;)Ljava/lang/String;"
+   ],
+   [
+    "mix",
+    "(JD)J"
+   ]
+  ],
+  "class": "com/example/jni/Native"
+ }
+}
