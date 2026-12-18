@@ -415,3 +415,151 @@ def test_resolve_helpers_work_without_a_cache(setup):
     image, table, where, tables = setup
     assert bind.resolve_table(_call(UnknownArg("x"), ConstArg(table), ConstArg(2)), {}, image)[0] is not None
     assert bind.resolve_class(ConstArg(where[CLASS]), image, True)[0] == CLASS
+
+
+# --------------------------------------------------------------------------- records over a run of several tables
+
+TWO_TABLES = [("initA", "()V", 0x10), ("runA", "(I)I", 0x20), ("initB", "(J)V", 0x30),
+              ("runB", "(Ljava/lang/String;)V", 0x40)]
+
+
+def _two_tables(record_slots, *, big_endian=False):
+    """gMethodsA (two entries) right before gMethodsB (two entries), and a records region at 0x9000 made of
+    ``record_slots(where)`` (pointer-sized values)."""
+    import struct
+
+    from jni_natives.core.memory import MemoryImage, Region
+
+    image, table, where = table_image(TWO_TABLES, extra_strings=["com/a/A", "com/b/B"], big_endian=big_endian)
+    fmt = (">" if big_endian else "<") + "Q"
+    records = Region(0x9000, b"".join(struct.pack(fmt, value) for value in record_slots(where, table)), "rec",
+                     True, True)
+    return MemoryImage(list(image.regions) + [records], ptrsize=8, big_endian=big_endian), table
+
+
+def _classes(image, tables, records):
+    nmap = bind.build_map(image, tables, records=records)
+    return [(m.method, m.class_name, m.jni_name, m.origin) for m in nmap.methods]
+
+
+@pytest.mark.parametrize("with_counts", [True, False])
+def test_records_of_adjacent_tables_give_each_table_its_own_class(with_counts):
+    """Two tables back to back are one scanned run; each record names the class of its own table."""
+    from jni_natives.core.scan import find_registration_records
+
+    def slots(where, table):
+        first = [where["com/a/A"], table] + ([2] if with_counts else [])
+        return first + [where["com/b/B"], table + 48] + ([2] if with_counts else [])
+
+    image, table = _two_tables(slots)
+    tables = find_tables(image, None).tables
+    assert [(t.address, len(t.entries)) for t in tables] == [(table, 4)]  # one run
+    records = find_registration_records(image, None, [e.address for t in tables for e in t.entries])
+    assert [(r.class_name, r.table) for r in records] == [("com/a/A", table), ("com/b/B", table + 48)]
+    assert _classes(image, tables, records) == [
+        ("initA", "com/a/A", "Java_com_a_A_initA", "record"), ("runA", "com/a/A", "Java_com_a_A_runA", "record"),
+        ("initB", "com/b/B", "Java_com_b_B_initB", "record"), ("runB", "com/b/B", "Java_com_b_B_runB", "record")]
+
+
+@pytest.mark.parametrize("big_endian", [False, True])
+def test_a_record_count_ends_its_class(big_endian):
+    """``{className, methods, count}``: the count (a jint, then zero padding on 64-bit) bounds the class."""
+    image, table = _two_tables(lambda where, table: [where["com/a/A"], table, 1 << 32 if big_endian else 1],
+                               big_endian=big_endian)
+    tables = find_tables(image, None).tables
+    records = [RegistrationRecord(0x9000, "com/a/A", table)]
+    assert [(name, cls) for name, cls, _jni, _origin in _classes(image, tables, records)] == [
+        ("initA", "com/a/A"), ("runA", None), ("initB", None), ("runB", None)]
+
+
+@pytest.mark.parametrize("third", [5, 0, -1, (7 << 32) | 1])
+def test_a_slot_that_is_no_usable_count_leaves_the_class_to_the_end_of_the_run(third):
+    """A count past the run, zero, negative, or with non-zero padding is not a count."""
+    image, table = _two_tables(lambda where, table: [where["com/a/A"], table, third & ((1 << 64) - 1)])
+    tables = find_tables(image, None).tables
+    records = [RegistrationRecord(0x9000, "com/a/A", table)]
+    assert {cls for _name, cls, _jni, _origin in _classes(image, tables, records)} == {"com/a/A"}
+
+
+def test_a_relocated_slot_after_a_record_is_a_pointer_not_a_count():
+    image, table = _two_tables(lambda where, table: [where["com/a/A"], table, 0])
+    tables = find_tables(image, None).tables
+    records = [RegistrationRecord(0x9000, "com/a/A", table)]
+    overlaid = image.with_overlay(RelocOverlay([(0x9010, 1)], ptrsize=8))
+    assert {cls for _name, cls, _jni, _origin in _classes(overlaid, tables, records)} == {"com/a/A"}
+    unreadable = [RegistrationRecord(0x9008, "com/a/A", table)]  # the slot after it is past the region
+    assert {cls for _name, cls, _jni, _origin in _classes(image, tables, unreadable)} == {"com/a/A"}
+
+
+def test_a_record_inside_a_run_leaves_the_entries_before_it_unknown():
+    image, table = _two_tables(lambda where, table: [where["com/b/B"], table + 48])
+    tables = find_tables(image, None).tables
+    records = [RegistrationRecord(0x9000, "com/b/B", table + 48)]
+    assert [(name, cls, origin) for name, cls, _jni, origin in _classes(image, tables, records)] == [
+        ("initA", None, "scan"), ("runA", None, "scan"), ("initB", "com/b/B", "record"), ("runB", "com/b/B", "record")]
+
+
+# --------------------------------------------------------------------------- many exports against a large table
+
+
+def test_distinct_long_name_exports_against_a_large_same_named_table():
+    """Each export is one lookup, not a pass over every registered method of the same name."""
+    import time
+
+    count = 5000
+    image, table, where = table_image([("m", "(I)V", 0x10)] * count, extra_strings=["a/B"])
+    tables = find_tables(image, None).tables
+    record = RegistrationRecord(0x9000, "a/B", table)
+    args = ["".join("IJ"[(n >> bit) & 1] for bit in range(17)) + "Z" for n in range(3000)]
+    exports = [ExportName(f"Java_a_B_m__{n}", 0x7000 + 4 * n, "a/B", "m", text) for n, text in enumerate(args)]
+    exports += [ExportName("Java_a_B_m__I", 0x6000, "a/B", "m", "I"), ExportName("Java_a_B_m", 0x6100, "a/B", "m"),
+                ExportName("Java_a_B_m__I", CODE + 0x10, "a/B", "m", "I")]
+    start = time.process_time()
+    nmap = bind.build_map(image, tables, records=[record], exports=exports)
+    if PERF:
+        assert time.process_time() - start < LOOSE_SECONDS
+    exported = {m.function: m for m in nmap.methods if m.origin == "export"}
+    assert len(exported) == len(args) + 2  # the export at the registered function is the same method
+    long_one = exported[0x7000 + 4 * 5]
+    assert long_one.signature is None and long_one.prototype.params[2:] == tuple(
+        ("jlong" if c == "J" else "jint" if c == "I" else "jboolean", f"arg{i}")
+        for i, c in enumerate(args[5], 1))
+    conflicts = dict(nmap.conflicts)
+    assert set(conflicts) == {0x6000, 0x6100}
+    tail = f"(and {count - bind.CONFLICT_EXAMPLES} more)"
+    assert conflicts[0x6000][0].startswith("Java_a_B_m__I is exported at 0x6000, but a/B.m(I)V is registered to ")
+    assert conflicts[0x6000][0].endswith(tail) and conflicts[0x6100][0].endswith(tail)
+    assert sum(1 for m in nmap.methods if m.origin == "record") == count
+
+
+def test_long_names_match_only_the_methods_with_their_exact_parameters():
+    image, table, where = table_image([("m", "(I)V", 0x10), ("m", "!(II)V", 0x20), ("m", "(La)b;)V", 0x30)],
+                                      extra_strings=["a/B"])
+    tables = find_tables(image, None).tables
+    record = RegistrationRecord(0x9000, "a/B", table)
+    exports = [ExportName("Java_a_B_m__II", 0x7000, "a/B", "m", "II"),
+               ExportName("Java_a_B_m__La_0029b_2", 0x7100, "a/B", "m", "La)b;"),
+               ExportName("Java_a_B_m__J", 0x7200, "a/B", "m", "J")]
+    nmap = bind.build_map(image, tables, records=[record], exports=exports)
+    exported = {m.function: m for m in nmap.methods if m.origin == "export"}
+    assert exported[0x7000].signature == "!(II)V" and exported[0x7100].signature == "(La)b;)V"
+    assert exported[0x7200].signature is None
+    assert [text for _f, (text,) in nmap.conflicts] == [
+        f"Java_a_B_m__II is exported at 0x7000, but a/B.m!(II)V is registered to {CODE + 0x20:#x}",
+        f"Java_a_B_m__La_0029b_2 is exported at 0x7100, but a/B.m(La)b;)V is registered to {CODE + 0x30:#x}"]
+
+
+def test_build_map_polls_cancellation_over_exports_and_functions():
+    from jni_natives.core.errors import AnalysisCancelled
+
+    image, table, where = table_image([("m", "(I)V", 0x10 + 4 * (i % 500)) for i in range(3000)],
+                                      extra_strings=["a/B"])
+    tables = find_tables(image, None).tables
+    exports = [ExportName(f"Java_a_B_m{i}", 0x7000 + 4 * i, "a/B", f"m{i}") for i in range(3000)]
+    with pytest.raises(AnalysisCancelled):  # no registration call: only the export and function loops poll
+        bind.build_map(image, tables, exports=exports, should_cancel=lambda: True)
+    with pytest.raises(AnalysisCancelled):  # no export either: the function loop
+        bind.build_map(image, tables, should_cancel=lambda: True)
+    polls = []
+    bind.build_map(image, tables, exports=exports, should_cancel=lambda: polls.append(1) and False)
+    assert len(polls) >= 3000 // bind.CANCEL_EXPORTS + 3500 // bind.CANCEL_FUNCTIONS

@@ -281,6 +281,27 @@ def test_registration_records_read_each_class_pointer_once_and_note_the_limit():
         scan.find_registration_records(image, None, [table], should_cancel=lambda: calls.append(1) or len(calls) > 3)
 
 
+def test_registration_records_keep_one_record_per_target():
+    """A region of the same [class name][table] pair over and over gives one record per table, not one per pair
+    (only the first, at the lowest address, is ever used)."""
+    image, table, where = table_image(THREE, extra_strings=["a/B", "c/D", "not a class"])
+    pairs = [where["a/B"], table] * 4096 + [where["c/D"], table + 24] * 4096 + [where["a/B"], table + 48]
+    regions = list(image.regions) + [Region(0x200000, b"".join(struct.pack("<Q", v) for v in pairs), "rec", True,
+                                            True)]
+    image = MemoryImage(regions, ptrsize=8)
+    targets = [table, table + 24, table + 48]
+    records = scan.find_registration_records(image, None, targets)
+    assert len(records) <= len(targets)
+    assert [(r.address, r.class_name, r.table) for r in records] == [
+        (0x200000, "a/B", table), (0x200000 + 16 * 4096, "c/D", table + 24), (0x200000 + 32 * 4096, "a/B", table + 48)]
+    # a pair whose class name is not valid does not use up its target
+    bad = [where["not a class"], table, where["a/B"], table]
+    image = MemoryImage(list(image.regions[:3]) + [Region(0x300000, b"".join(struct.pack("<Q", v) for v in bad),
+                                                          "rec", True, True)], ptrsize=8)
+    assert [(r.address, r.class_name) for r in scan.find_registration_records(image, None, [table])] == [
+        (0x300010, "a/B")]
+
+
 def test_cancellation_is_polled_inside_a_window():
     image = _reuse_image([CODE] * 5000, string_at_code=b"(I)V\0")
     calls = []

@@ -229,6 +229,11 @@ class _Task(bn.BackgroundTaskThread):
         self._progress("Reading packed relocations")
         return adapter.relocation_overlay(self.bv, image, self._cancelled)
 
+    def _symbols(self) -> adapter.ViewSymbols:
+        self._progress("Reading symbols")
+        return adapter.view_symbols(self.bv, adapter.load_state(self.bv)["named"], cancelled=self._cancelled,
+                                    progress=self._progress)
+
     def _build(self, image: MemoryImage, tables, symbols: adapter.ViewSymbols, functions=None,
                records=(), notes: Tuple[str, ...] = (), cache: Optional[ScanCache] = None,
                keep: Optional[Callable[[ConcreteCall], bool]] = None) -> NativeMap:
@@ -288,11 +293,13 @@ class MapTask(_Task):
                              should_cancel=self._cancelled, progress=self._progress, cache=cache)
         self._progress("Reading registration records")
         record_notes: List[str] = []
-        records = find_registration_records(image, ranges, [t.address for t in result.tables],
+        # every entry may start a table of its own (a scanned run can hold several tables back to back), so a
+        # [class name][table] record may point at any of them
+        records = find_registration_records(image, ranges, [e.address for t in result.tables for e in t.entries],
                                             should_cancel=self._cancelled,
                                             max_bytes=self.options.max_scan_mib << 20, cache=cache,
                                             notes=record_notes)
-        symbols = adapter.view_symbols(self.bv, adapter.load_state(self.bv)["named"])
+        symbols = self._symbols()
         self.nmap = nmap = self._build(image, result.tables, symbols, records=records,
                                        notes=result.notes + tuple(record_notes), cache=cache)
         title = f"{MENU}: {_file_name(self.bv)}"
@@ -319,7 +326,7 @@ class TableHereTask(_Task):
             _notify(f"No JNINativeMethod table at {self.address:#x}: {exc}", level="warn")
             return
         tables: Tuple[MethodTable, ...] = (table,)
-        symbols = adapter.view_symbols(self.bv, adapter.load_state(self.bv)["named"])
+        symbols = self._symbols()
         referencing = set()
         for ref in self.bv.get_code_refs(table.address, 3 * image.ptrsize * len(table.entries)):
             start = getattr(getattr(ref, "function", None), "start", None)

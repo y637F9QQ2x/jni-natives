@@ -39,6 +39,9 @@ MAX_REGISTERED_ENTRIES = 200_000
 MAX_CONFLICTS = 20_000
 #: Registered methods named in the conflict of one export.
 CONFLICT_EXAMPLES = 3
+#: Exports, and functions, handled between two cancellation checks.
+CANCEL_EXPORTS = 1024
+CANCEL_FUNCTIONS = 1024
 
 Cancel = Optional[Callable[[], bool]]
 
@@ -241,6 +244,55 @@ def _entry_index(tables: Iterable[MethodTable]) -> Dict[int, Tuple[MethodTable, 
     return index
 
 
+def _record_count(image: MemoryImage, record: RegistrationRecord) -> Optional[int]:
+    """The ``jint`` count of a ``{className, methods, count}`` record, or ``None`` when the slot after the table
+    pointer does not hold one.
+
+    The count is the 32-bit integer at the start of that slot, in the
+    image's byte order; on a 64-bit image the other half of the slot (the
+    struct's padding) must be zero, and a slot the relocation overlay
+    supplies holds a pointer, not a count.
+    """
+    size = image.ptrsize
+    addr = record.address + 2 * size
+    try:
+        raw = image.read(addr, size)
+    except ParseError:
+        return None
+    if image.overlay is not None and image.overlay.covers(addr):
+        return None
+    if any(raw[4:]):
+        return None
+    value = int.from_bytes(raw[:4], "big" if image.big_endian else "little", signed=True)
+    return value if value > 0 else None
+
+
+def _entry_hints(table: MethodTable, hints: Mapping[int, str], counts: Mapping[int, Optional[int]]
+                 ) -> List[Optional[str]]:
+    """The class a data record gives each entry of ``table``.
+
+    A record's class applies from the entry it points at up to the next
+    entry that has a record of its own (a scanned run may hold several
+    tables back to back), or for exactly its count of entries when the
+    record carries a count that fits in the rest of the run.
+    """
+    out: List[Optional[str]] = []
+    hint: Optional[str] = None
+    left = 0
+    total = len(table.entries)
+    for position, entry in enumerate(table.entries):
+        own = hints.get(entry.address)
+        if own is not None:
+            hint = own
+            count = counts.get(entry.address)
+            left = count if count is not None and count <= total - position else total - position
+        elif left <= 0:
+            hint = None
+        out.append(hint)
+        left -= 1
+    return out
+
+
 @dataclass(frozen=True)
 class _Found:
     """A table entry with the class it was registered for."""
@@ -312,7 +364,10 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
     are listed as conflicts, and so are exports that differ from a
     registration of the same method (one conflict per export, at most
     :data:`MAX_CONFLICTS`).  ``is_external`` marks functions that are imports
-    or stubs.  ``should_cancel`` is polled once per registration call;
+    or stubs.  A data record (``records``) names the class of the entries
+    from the one it points at up to the next entry with a record of its own,
+    or for its count of entries when it has one.  ``should_cancel`` is
+    polled once per registration call and every 1024 exports and functions;
     ``cache`` is the run's :class:`.scan.ScanCache`.
     """
     cache = cache if cache is not None else ScanCache(image)
@@ -320,16 +375,18 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
     tables = list(tables)
     index = _entry_index(tables)
     hints: Dict[int, str] = {}
+    counts: Dict[int, Optional[int]] = {}
     for record in records:
-        hints.setdefault(record.table, record.class_name)
+        if record.table not in hints:
+            hints[record.table] = record.class_name
+            counts[record.table] = _record_count(image, record)
     lost: List[Unresolved] = list(unresolved)
     extra: Dict[int, MethodTable] = {}
     registrations, found = _registered(image, concrete_calls, index, hints, lost, extra, cache, out_notes,
                                        should_cancel)
     registered = {item.entry.address for item in found}
     for table in tables:
-        hint = hints.get(table.address)
-        for entry in table.entries:
+        for entry, hint in zip(table.entries, _entry_hints(table, hints, counts)):
             if entry.address not in registered:
                 found.append(_Found(hint, "inferred from a data record" if hint else "no registration found", entry,
                                     None, "record" if hint else "scan"))
@@ -359,12 +416,14 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
                                     item.origin, entry.address, item.site, jni_name, protos.get(desc),
                                     class_source=item.source, fast=desc.fast))
     conflicts = _Conflicts()
-    methods.extend(_export_methods(exports, methods, conflicts, protos))
+    methods.extend(_export_methods(exports, methods, conflicts, protos, should_cancel))
     by_function: Dict[int, List[NativeMethod]] = {}
     for method in methods:
         by_function.setdefault(method.function, []).append(method)
     final: List[NativeMethod] = []
-    for function in sorted(by_function):
+    for number, function in enumerate(sorted(by_function)):
+        if should_cancel is not None and not number % CANCEL_FUNCTIONS and should_cancel():
+            raise AnalysisCancelled("cancelled")
         group = by_function[function]
         shared = len({(m.class_name, m.method, m.signature) for m in group}) > 1
         agree = len({(m.prototype.ret, m.prototype.params) for m in group if m.prototype is not None}) <= 1
@@ -412,7 +471,7 @@ class _Conflicts:
 
 
 def _export_methods(exports: Sequence[ExportName], methods: Sequence[NativeMethod], conflicts: _Conflicts,
-                    protos: _Prototypes) -> List[NativeMethod]:
+                    protos: _Prototypes, should_cancel: Cancel = None) -> List[NativeMethod]:
     """Methods for the ``Java_`` exports that no table entry already maps to the same function.
 
     An export that matches one registered method takes its signature (a full
@@ -423,22 +482,36 @@ def _export_methods(exports: Sequence[ExportName], methods: Sequence[NativeMetho
     export whose registered methods use other functions is one conflict
     that names the first few of them.
     """
+    # one pass over the methods: by (class, method) for short names, by (class, method, parameters) for long
+    # names, so each export is one lookup (a long name matches a method whose descriptor has exactly its
+    # parameters; both descriptors are valid, so this is the same as comparing the "(<args>)" prefixes)
     by_key: Dict[Tuple[str, str], List[NativeMethod]] = {}
+    by_args: Dict[Tuple[str, str, str], List[NativeMethod]] = {}
+    parsed: Dict[str, Optional[MethodDescriptor]] = {}
     for method in methods:
         if method.class_name is not None:
             by_key.setdefault((method.class_name, method.method), []).append(method)
+            signature = method.signature or ""
+            if signature not in parsed:
+                parsed[signature] = parse_signature(signature)
+            desc = parsed[signature]
+            if desc is not None:
+                by_args.setdefault((method.class_name, method.method, desc.args), []).append(method)
     matched: Dict[Tuple[str, str, Optional[str]], Tuple[List[NativeMethod], frozenset]] = {}
     seen: Set[Tuple[str, str, Optional[str], int]] = set()
     out: List[NativeMethod] = []
-    for export in exports:
+    for number, export in enumerate(exports):
+        if should_cancel is not None and not number % CANCEL_EXPORTS and should_cancel():
+            raise AnalysisCancelled("cancelled")
         key = (export.class_name, export.method, export.arg_descriptor)
         if key + (export.address,) in seen:
             continue
         seen.add(key + (export.address,))
         if key not in matched:
-            found = [m for m in by_key.get((export.class_name, export.method), ())
-                     if export.arg_descriptor is None or
-                     (m.signature or "").lstrip("!").startswith(f"({export.arg_descriptor})")]
+            if export.arg_descriptor is None:
+                found = by_key.get((export.class_name, export.method), [])
+            else:
+                found = by_args.get((export.class_name, export.method, export.arg_descriptor), [])
             matched[key] = (found, frozenset(m.function for m in found))
         matches, functions = matched[key]
         if export.address in functions:

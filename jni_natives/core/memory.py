@@ -15,20 +15,32 @@ the bytes as they are.
 from __future__ import annotations
 
 import bisect
+import heapq
 import struct
 from array import array
 from itertools import islice
-from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from .errors import LimitError, ParseError
+from .errors import AnalysisCancelled, LimitError, ParseError
 from .model import Region
 
-__all__ = ["MAX_CSTRING", "MemoryImage", "Region", "RelocOverlay", "WINDOW_OVERLAP"]
+__all__ = ["MAX_CSTRING", "MemoryImage", "Region", "RelocOverlay", "SORT_CHUNK", "WINDOW_OVERLAP"]
 
 #: Longest C string :meth:`MemoryImage.cstring` reads by default.
 MAX_CSTRING = 4096
 #: Pointer slots consecutive windows share (a JNINativeMethod entry is three slots long).
 WINDOW_OVERLAP = 2
+#: Overlay entries one ``sorted()`` call sorts at most (one C-level call holds the GIL for its whole run).
+SORT_CHUNK = 262144
+#: Overlay entries merged (or filtered) between two cancellation checks.
+CANCEL_STEP = 1024
+
+Cancel = Optional[Callable[[], bool]]
+
+
+def _check(should_cancel: Cancel) -> None:
+    if should_cancel is not None and should_cancel():
+        raise AnalysisCancelled("cancelled")
 
 
 def _increasing(values: Sequence[int]) -> bool:
@@ -36,43 +48,75 @@ def _increasing(values: Sequence[int]) -> bool:
     return all(low < high for low, high in zip(values, islice(values, 1, None)))
 
 
-def _sorted_pairs(addrs: array, values: array) -> Tuple[array, array]:
-    """``addrs`` sorted without repeats and their ``values``; of repeated addresses the last value wins."""
+def _batches(items: Iterator[int], should_cancel: Cancel) -> Iterator[List[int]]:
+    """``items`` in lists of :data:`CANCEL_STEP`, with a cancellation check before each."""
+    while True:
+        _check(should_cancel)
+        batch = list(islice(items, CANCEL_STEP))
+        if not batch:
+            return
+        yield batch
+
+
+def _sorted_pairs(addrs: array, values: array, should_cancel: Cancel = None) -> Tuple[array, array]:
+    """``addrs`` sorted without repeats and their ``values``; of repeated addresses the last value wins.
+
+    The indexes are sorted in chunks of :data:`SORT_CHUNK` and the chunks
+    merged in Python, so no single call holds the GIL over the whole
+    overlay.  Both steps are stable (a chunk's ``sorted`` keeps equal
+    addresses in order, and the merge takes equal addresses from earlier
+    chunks first), so later pairs stay later and the last value wins.
+    """
     if _increasing(addrs):
         return addrs, values
+    key = addrs.__getitem__
+    chunks = []
+    for low in range(0, len(addrs), SORT_CHUNK):
+        _check(should_cancel)
+        chunks.append(sorted(range(low, min(len(addrs), low + SORT_CHUNK)), key=key))
+    merged = heapq.merge(*chunks, key=key) if len(chunks) > 1 else iter(chunks[0])
     out_addrs = array("Q")
     out_values = array("Q")
-    for index in sorted(range(len(addrs)), key=addrs.__getitem__):  # stable: later pairs stay later
-        addr = addrs[index]
-        if out_addrs and out_addrs[-1] == addr:
-            out_values[-1] = values[index]
-        else:
-            out_addrs.append(addr)
-            out_values.append(values[index])
+    for batch in _batches(merged, should_cancel):
+        for index in batch:
+            addr = addrs[index]
+            if out_addrs and out_addrs[-1] == addr:
+                out_values[-1] = values[index]
+            else:
+                out_addrs.append(addr)
+                out_values.append(values[index])
     return out_addrs, out_values
 
 
-def _sorted_unique(addrs: array) -> array:
+def _sorted_unique(addrs: array, should_cancel: Cancel = None) -> array:
+    """``addrs`` sorted without repeats (sorted in chunks and merged, like :func:`_sorted_pairs`)."""
     if _increasing(addrs):
         return addrs
+    chunks = []
+    for low in range(0, len(addrs), SORT_CHUNK):
+        _check(should_cancel)
+        chunks.append(sorted(addrs[low:low + SORT_CHUNK]))
+    merged = heapq.merge(*chunks) if len(chunks) > 1 else iter(chunks[0])
     out = array("Q")
-    for addr in sorted(addrs):
-        if not out or out[-1] != addr:
-            out.append(addr)
+    for batch in _batches(merged, should_cancel):
+        for addr in batch:
+            if not out or out[-1] != addr:
+                out.append(addr)
     return out
 
 
-def _without(addrs: array, remove: array) -> array:
+def _without(addrs: array, remove: array, should_cancel: Cancel = None) -> array:
     """The sorted ``addrs`` that are not in the sorted ``remove`` (one merge pass)."""
     if not remove:
         return addrs
     out = array("Q")
     other = 0
-    for addr in addrs:
-        while other < len(remove) and remove[other] < addr:
-            other += 1
-        if other >= len(remove) or remove[other] != addr:
-            out.append(addr)
+    for batch in _batches(iter(addrs), should_cancel):
+        for addr in batch:
+            while other < len(remove) and remove[other] < addr:
+                other += 1
+            if other >= len(remove) or remove[other] != addr:
+                out.append(addr)
     return out
 
 
@@ -104,23 +148,35 @@ class RelocOverlay:
 
     @classmethod
     def from_arrays(cls, exp_addrs: array, exp_values: array, imp_addrs: Optional[array] = None, *,
-                    delta: int = 0, ptrsize: int = 8) -> "RelocOverlay":
+                    delta: int = 0, ptrsize: int = 8, should_cancel: Cancel = None) -> "RelocOverlay":
         """An overlay from parallel ``array('Q')`` of explicit addresses and values and an array of implicit
-        addresses (in any order; of repeated explicit addresses the last value wins)."""
+        addresses (in any order; of repeated explicit addresses the last value wins).
+
+        ``should_cancel`` is polled between the sorted chunks and every
+        :data:`CANCEL_STEP` entries of the merges (:class:`.errors.AnalysisCancelled`).
+        """
         if ptrsize not in (4, 8):
             raise ValueError(f"unsupported pointer size {ptrsize!r}")
         if len(exp_addrs) != len(exp_values):
             raise ValueError("explicit addresses and values differ in length")
         overlay = object.__new__(cls)
         mask = (1 << (8 * ptrsize)) - 1
-        values = exp_values if ptrsize == 8 else array("Q", (value & mask for value in exp_values))
-        overlay._fill(exp_addrs, values, imp_addrs if imp_addrs is not None else array("Q"), delta, ptrsize)
+        if ptrsize == 8:
+            values = exp_values
+        else:
+            values = array("Q")
+            for low in range(0, len(exp_values), SORT_CHUNK):
+                _check(should_cancel)
+                values.extend(value & mask for value in exp_values[low:low + SORT_CHUNK])
+        overlay._fill(exp_addrs, values, imp_addrs if imp_addrs is not None else array("Q"), delta, ptrsize,
+                      should_cancel)
         return overlay
 
-    def _fill(self, exp_addrs: array, exp_values: array, imp_addrs: array, delta: int, ptrsize: int) -> None:
+    def _fill(self, exp_addrs: array, exp_values: array, imp_addrs: array, delta: int, ptrsize: int,
+              should_cancel: Cancel = None) -> None:
         self.mask = (1 << (8 * ptrsize)) - 1
-        self._exp_addr, self._exp_value = _sorted_pairs(exp_addrs, exp_values)
-        self._imp_addr = _without(_sorted_unique(imp_addrs), self._exp_addr)
+        self._exp_addr, self._exp_value = _sorted_pairs(exp_addrs, exp_values, should_cancel)
+        self._imp_addr = _without(_sorted_unique(imp_addrs, should_cancel), self._exp_addr, should_cancel)
         self.delta = delta
 
     def __len__(self) -> int:

@@ -54,7 +54,7 @@ def test_real_library(path):
         pytest.skip(f"not a library the core maps: {exc}")
     image = image.with_overlay(overlay)
     result = scan.find_tables(image, None)
-    records = scan.find_registration_records(image, None, [t.address for t in result.tables])
+    records = scan.find_registration_records(image, None, [e.address for t in result.tables for e in t.entries])
     nmap = bind.build_map(image, result.tables, records=records, ptrsize=image.ptrsize)
     elapsed = time.process_time() - start
     if os.environ.get("JNI_NATIVES_PERF"):

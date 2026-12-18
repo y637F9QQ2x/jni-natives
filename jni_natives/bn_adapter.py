@@ -326,22 +326,37 @@ class ViewSymbols:
     wrappers: Dict[int, WrapperSpec] = field(default_factory=dict)
 
 
-def view_symbols(bv, named_by_plugin: Iterable[int] = ()) -> ViewSymbols:
+#: Symbols handled between two cancellation checks (and progress reports) in :func:`view_symbols`.
+SYMBOL_STEP = 1024
+
+
+def view_symbols(bv, named_by_plugin: Iterable[int] = (), *, cancelled: Cancelled = None,
+                 progress: Progress = None) -> ViewSymbols:
     """The ``Java_`` exports, ``JNI_OnLoad`` and the registration wrappers of the view.
 
     Only symbols a loader defined count as exports, so the names this
-    plugin gives functions are not read back as exports.
+    plugin gives functions are not read back as exports.  Each function
+    symbol's address, names and auto flag are read once (the wrapper pass
+    reuses them); ``cancelled`` is polled, and ``progress`` told, every
+    :data:`SYMBOL_STEP` symbols.
     """
     ours = set(named_by_plugin)
     pe_x86 = is_pe_x86(bv)
     macho = view_format(bv).lower() in ("mach-o", "macho")
     result = ViewSymbols()
     seen: Set[Tuple[int, str]] = set()
-    for symbol in _symbols_of_type(bv, bn.SymbolType.FunctionSymbol):
+    functions = _symbols_of_type(bv, bn.SymbolType.FunctionSymbol)
+    read: List[Tuple[int, List[str]]] = []
+    for index, symbol in enumerate(functions):
+        if not index % SYMBOL_STEP:
+            _check_cancel(cancelled)
+            if progress is not None and index:
+                progress(f"Reading symbols ({index}/{len(functions)})")
         address = getattr(symbol, "address", None)
         if not isinstance(address, int):
             continue
         names = _names(symbol)
+        read.append((address, names))
         if any(n.lstrip("_").startswith("JNI_OnLoad") for n in names) and address not in result.onload:
             result.onload.append(address)
         if getattr(symbol, "auto", True) and address not in ours:
@@ -352,18 +367,28 @@ def view_symbols(bv, named_by_plugin: Iterable[int] = ()) -> ViewSymbols:
                         seen.add((address, export.symbol))
                         result.exports.append(export)
                     break
-    for kind in (bn.SymbolType.FunctionSymbol, bn.SymbolType.ImportedFunctionSymbol,
-                 bn.SymbolType.ImportAddressSymbol, bn.SymbolType.ExternalSymbol,
-                 bn.SymbolType.LibraryFunctionSymbol):
-        for symbol in _symbols_of_type(bv, kind):
+
+    def wrapper(address: int, names: Sequence[str]) -> None:
+        if address in result.wrappers:
+            return
+        for name in names:
+            spec = wrapper_role(name)
+            if spec is not None:
+                result.wrappers[address] = spec
+                return
+
+    for index, (address, names) in enumerate(read):
+        if not index % SYMBOL_STEP:
+            _check_cancel(cancelled)
+        wrapper(address, names)
+    for kind in (bn.SymbolType.ImportedFunctionSymbol, bn.SymbolType.ImportAddressSymbol,
+                 bn.SymbolType.ExternalSymbol, bn.SymbolType.LibraryFunctionSymbol):
+        for index, symbol in enumerate(_symbols_of_type(bv, kind)):
+            if not index % SYMBOL_STEP:
+                _check_cancel(cancelled)
             address = getattr(symbol, "address", None)
-            if not isinstance(address, int) or address in result.wrappers:
-                continue
-            for name in _names(symbol):
-                spec = wrapper_role(name)
-                if spec is not None:
-                    result.wrappers[address] = spec
-                    break
+            if isinstance(address, int) and address not in result.wrappers:
+                wrapper(address, _names(symbol))
     return result
 
 
@@ -1163,14 +1188,20 @@ def _tag(func, text: str, summary: ApplySummary) -> None:
         _error(summary, f"the '{TAG_TYPE}' tag could not be added to the function at {func.start:#x}")
 
 
+#: Table entries applied between two cancellation checks (and progress reports).
+ENTRY_STEP = 256
+
+
 def _apply_tables(bv, nmap: NativeMap, options: ApplyOptions, state: State, summary: ApplySummary,
-                  cancelled: Cancelled) -> None:
+                  cancelled: Cancelled, progress: Progress = None) -> None:
     types = _Types(bv)
     ptrsize = view_arch(bv)[0]
     by_entry: Dict[int, List[NativeMethod]] = {}
     for method in nmap.methods:
         if method.entry is not None:
             by_entry.setdefault(method.entry, []).append(method)
+    total = sum(len(table.entries) for table in nmap.tables)
+    done = 0
     for index, table in enumerate(nmap.tables):
         if not index % 64:
             _check_cancel(cancelled)
@@ -1191,6 +1222,11 @@ def _apply_tables(bv, nmap: NativeMap, options: ApplyOptions, state: State, summ
                     state["tables"][table.address] = str(applied.type) if applied is not None else str(array_type)
                     summary.tables_typed += 1
             for entry in table.entries:
+                done += 1
+                if not done % ENTRY_STEP:
+                    _check_cancel(cancelled)
+                    if progress is not None:
+                        progress(f"Applying ({done}/{total} table entries)")
                 for offset, target in ((0, entry.name_ptr), (ptrsize, entry.sig_ptr), (2 * ptrsize, entry.function)):
                     bv.add_user_data_ref(entry.address + offset, target)
                     summary.data_refs += 1
@@ -1252,7 +1288,9 @@ def _apply_sites(bv, nmap: NativeMap, summary: ApplySummary, cancelled: Cancelle
             _set_comment(func, site, site_comment(regs), summary)
         except Exception as exc:
             _error(summary, f"could not comment the call at {site:#x}: {exc}")
-    for item in nmap.unresolved:
+    for index, item in enumerate(nmap.unresolved):
+        if not index % 64:
+            _check_cancel(cancelled)
         if item.weak:  # maybe not a registration at all: reported, not commented
             continue
         func = bv.get_function_at(item.function)
@@ -1280,7 +1318,7 @@ def apply_map(bv, nmap: NativeMap, options: ApplyOptions, *, progress: Progress 
             try:
                 if options.type_functions or options.type_tables:
                     ensure_types(bv, summary)
-                _apply_tables(bv, nmap, options, state, summary, cancelled)
+                _apply_tables(bv, nmap, options, state, summary, cancelled, progress)
                 _apply_functions(bv, nmap, options, state, summary, progress, cancelled)
                 _apply_sites(bv, nmap, summary, cancelled)
                 _check_cancel(cancelled)

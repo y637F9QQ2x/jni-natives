@@ -40,7 +40,7 @@ CASES = 2000
 #: Every elapsed-time assertion below is opt-in (``JNI_NATIVES_PERF=1``); by default the work and every
 #: functional assertion still run, only the clock comparison is skipped (slow shared CI runners).
 PERF = bool(os.environ.get("JNI_NATIVES_PERF"))
-CASE_SECONDS = 0.05 if PERF else 1.0
+CASE_SECONDS = 0.05  # compared only with JNI_NATIVES_PERF set
 MODULE_SECONDS = 60.0
 #: Small limit the expanding decoder is fuzzed with (the stretch parser runs with the real one).
 EXPAND_LIMIT = 1 << 12
@@ -337,8 +337,10 @@ def _scan_case(image: MemoryImage) -> None:
     except ParseError:
         pass
     notes = []
-    starts = [t.address for t in result.tables] or [image.end - 3 * image.ptrsize]
-    scan.find_registration_records(image, None, starts, cache=cache, notes=notes, max_bytes=1 << 20)
+    # every entry may start a table (as the map command searches), and at most one record per target is kept
+    starts = [e.address for t in result.tables for e in t.entries] or [image.end - 3 * image.ptrsize]
+    records = scan.find_registration_records(image, None, starts, cache=cache, notes=notes, max_bytes=1 << 20)
+    assert len(records) <= len(set(starts)) and len({r.table for r in records}) == len(records)
 
 
 def _reuse_seed(ptrsize: int, rng: random.Random) -> MemoryImage:

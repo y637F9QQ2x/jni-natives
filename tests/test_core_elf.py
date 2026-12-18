@@ -158,6 +158,8 @@ def test_too_many_dynamic_entries_are_clamped_with_a_note_and_failing_reads():
     at = elfgen.phdr_offset(lib) + 3 * 56
     data = elfgen.patch(lib.data + b"\x01" * (16 * (elf.MAX_DYNAMIC + 1)), at + 8, struct.pack("<Q", len(lib.data)))
     data = elfgen.patch(data, at + 32, struct.pack("<Q", 16 * (elf.MAX_DYNAMIC + 2)))
+    # the loaders find the array at p_vaddr; with p_vaddr outside every PT_LOAD, p_offset (the filler) is read
+    data = elfgen.patch(data, at + 16, struct.pack("<Q", 0x7000000000))
     calls = []
 
     def read(offset, size):
@@ -260,3 +262,188 @@ def test_segments_that_map_the_same_bytes_share_them_and_are_capped():
     with pytest.raises(LimitError, match="bytes of segments"):
         elf.map_image(info, lambda o, s: many[o:o + s])
     assert elf.image_limit(1 << 40) == elf.MAX_IMAGE and elf.image_limit(-5) == 1 << 20
+
+
+# --------------------------------------------------------------------------- PT_DYNAMIC as the loaders read it
+
+
+def _dynamic_header(lib):
+    """The file offset of PT_DYNAMIC's program header (the fourth) in an elfgen library (64-bit, little-endian)."""
+    return elfgen.phdr_offset(lib) + 3 * 56
+
+
+def _found_everything(lib, data):
+    """The APS2 overlay and the method table are found in ``data`` (``lib`` with its headers patched)."""
+    from jni_natives.core import relocs, scan
+
+    read = lambda offset, size: data[offset:offset + size]  # noqa: E731
+    info = elf.parse_elf(read, len(data))
+    image = elf.map_image(info, read)
+    overlay, summary = relocs.overlay_for_elf(info, read, image, 0)
+    (source,) = summary.sources
+    assert source.kind == "APS2 RELA" and source.overlaid == 9
+    tables = scan.find_tables(image.with_overlay(overlay), None).tables
+    assert [(t.address, len(t.entries)) for t in tables] == [(lib.table, 3)]
+    assert [e.function for e in tables[0].entries] == lib.functions
+    return info, summary
+
+
+def test_an_undersized_dynamic_size_does_not_hide_the_packed_relocations():
+    """bionic and glibc read PT_DYNAMIC up to DT_NULL whatever its p_filesz says."""
+    lib = elfgen.make_library(packing="aps2-rela")
+    at = _dynamic_header(lib)
+    assert struct.unpack_from("<Q", lib.data, at + 32)[0] == 112
+    data = elfgen.patch(lib.data, at + 32, struct.pack("<Q", 16))  # only DT_SYMTAB
+    info, summary = _found_everything(lib, data)
+    assert info.dynamic == _info(lib).dynamic
+    assert info.notes == ("PT_DYNAMIC's p_filesz (16 bytes) covers fewer than the 7 entries read; the array was read "
+                          "up to DT_NULL, as the loaders do",)
+    assert summary.notes[0] == info.notes[0]
+
+
+def test_a_dynamic_offset_that_disagrees_with_the_address_reads_the_address():
+    """The loaders find the dynamic array at load_bias + p_vaddr; p_offset is not used."""
+    lib = elfgen.make_library(packing="aps2-rela")
+    at = _dynamic_header(lib)
+    offset, vaddr = struct.unpack_from("<QQ", lib.data, at + 8)
+    data = elfgen.patch(lib.data, at + 8, struct.pack("<Q", 0x1300))  # zeros in the code segment: DT_NULL at once
+    info, _summary = _found_everything(lib, data)
+    assert info.dynamic == _info(lib).dynamic
+    assert info.notes == (f"PT_DYNAMIC's p_offset 0x1300 is not the file offset {offset:#x} of its address "
+                          f"{vaddr:#x}; the array at the address was read, as the loaders do",)
+    beyond = elfgen.patch(lib.data, at + 8, struct.pack("<Q", 1 << 40))  # far outside the file: no matter
+    assert elf.parse_elf(lambda o, s: beyond[o:o + s], len(beyond)).dynamic == _info(lib).dynamic
+
+
+def test_a_dynamic_address_outside_the_segments_falls_back_to_the_offset():
+    lib = elfgen.make_library(packing="aps2-rela")
+    at = _dynamic_header(lib)
+    data = elfgen.patch(lib.data, at + 16, struct.pack("<Q", 0x7000000000))
+    info = elf.parse_elf(lambda o, s: data[o:o + s], len(data))
+    assert info.dynamic == _info(lib).dynamic and info.notes == ()
+    nowhere = elfgen.patch(data, at + 8, struct.pack("<Q", len(data)))
+    assert elf.parse_elf(lambda o, s: nowhere[o:o + s], len(nowhere)).dynamic == {}
+
+
+def test_a_dynamic_array_without_dt_null_stops_at_the_end_of_its_segment():
+    lib = elfgen.make_library(packing="aps2-rela")
+    at = _dynamic_header(lib)
+    offset, _vaddr, _paddr, filesz = struct.unpack_from("<QQQQ", lib.data, at + 8)
+    null = offset + filesz - 16
+    assert lib.data[null:null + 16] == b"\0" * 16
+    data = elfgen.patch(lib.data, null, struct.pack("<QQ", 0x6FFFFFF0, 1)) + b"\x05" * 4096  # no DT_NULL at all
+    reads = []
+
+    def read(position, size):
+        reads.append((position, size))
+        return data[position:position + size]
+
+    info = elf.parse_elf(read, len(data))
+    assert dict(info.dynamic) == {**_info(lib).dynamic, 0x6FFFFFF0: 1} and info.notes == ()
+    assert all(position + size <= offset + filesz for position, size in reads if position >= offset)
+
+
+def test_a_dynamic_array_found_through_its_address_is_capped_without_dt_null():
+    lib = elfgen.make_library()
+    filler = b"\x01" * (16 * (elf.MAX_DYNAMIC + 10))
+    phoff = len(lib.data) + len(filler)
+    loads = struct.pack("<IIQQQQQQ", 1, 6, len(lib.data), 0x100000, 0x100000, len(filler), len(filler), 0x1000)
+    dynamic = struct.pack("<IIQQQQQQ", 2, 6, 0, 0x100000, 0x100000, 16, 16, 8)
+    data = elfgen.patch(lib.data, 0x20, struct.pack("<Q", phoff))
+    data = elfgen.patch(data, 0x38, struct.pack("<H", 2)) + filler + loads + dynamic
+    calls = []
+
+    def read(offset, size):
+        calls.append(size)
+        return data[offset:offset + size]
+
+    info = elf.parse_elf(read, len(data))
+    assert dict(info.dynamic) == {0x0101010101010101: 0x0101010101010101}
+    assert f"PT_DYNAMIC has no DT_NULL in its first {elf.MAX_DYNAMIC} entries; at most {elf.MAX_DYNAMIC} were read" \
+        in info.notes and len(info.notes) == 3
+    assert max(calls) <= 16 * elf.DYNAMIC_CHUNK and sum(calls) <= 16 * elf.MAX_DYNAMIC + 1024  # headers + the cap
+
+
+def _move_to_the_end(data: bytes, offset: int, tags) -> bytes:
+    """The dynamic array at ``offset`` with the first entry of each of ``tags`` moved just before DT_NULL."""
+    entries = []
+    position = offset
+    while True:
+        tag, value = struct.unpack_from("<QQ", data, position)
+        entries.append((tag, value))
+        position += 16
+        if tag == 0:
+            break
+    first = {}
+    for index, (tag, _value) in enumerate(entries):
+        if tag in tags and tag not in first:
+            first[tag] = index
+    moved = [entries[index] for index in sorted(first.values())]
+    kept = [entry for index, entry in enumerate(entries) if index not in first.values()]
+    rewritten = kept[:-1] + moved + kept[-1:]
+    return elfgen.patch(data, offset, b"".join(struct.pack("<QQ", tag, value) for tag, value in rewritten))
+
+
+def test_a_repeated_dynamic_tag_keeps_its_last_value_as_the_loaders_do():
+    """A decoy DT_ANDROID_RELA/RELASZ pair before the real one must not hide the packed relocations."""
+    lib = elfgen.make_library(packing="aps2-rela", extra_dynamic=[(elfgen.DT_ANDROID_RELA, 0x40),
+                                                                    (elfgen.DT_ANDROID_RELASZ, 8)])
+    offset = struct.unpack_from("<Q", lib.data, _dynamic_header(lib) + 8)[0]
+    data = _move_to_the_end(lib.data, offset, {elfgen.DT_ANDROID_RELA, elfgen.DT_ANDROID_RELASZ})
+    tags = [struct.unpack_from("<Q", data, offset + 16 * i)[0] for i in range(9)]
+    decoy = struct.unpack_from("<Q", data, offset + 16 * tags.index(elfgen.DT_ANDROID_RELA) + 8)[0]
+    assert decoy == 0x40 and tags[-3:] == [elfgen.DT_ANDROID_RELA, elfgen.DT_ANDROID_RELASZ, 0]
+    info, summary = _found_everything(lib, data)
+    assert info.dynamic[elf.DT["ANDROID_RELA"]] != 0x40 and info.dynamic[elf.DT["ANDROID_RELASZ"]] == len(lib.blob)
+    assert info.notes == ("dynamic tags that appear more than once (the last value is used, as the loaders do): "
+                          "DT_ANDROID_RELA, DT_ANDROID_RELASZ",)
+    assert summary.notes[0] == info.notes[0]
+
+
+def _patch_dynamic_header(data: bytes, rng):
+    """PT_DYNAMIC's p_offset, p_vaddr and/or p_filesz set to values near, inside or far outside the file; returns
+    the data and the patched field offsets."""
+    at = 64 + 3 * 56
+    out = data
+    size = len(data)
+    fields = rng.sample([8, 16, 32], rng.randint(1, 3))
+    for field in fields:
+        value = rng.choice([0, 8, 16, 0x1300, size - 16, size, size + 8, 0x2000, 0xA000 + 8 * rng.randrange(16),
+                            rng.randrange(1 << 64), (1 << 64) - 16, 0x7FFFFFFFFFFFFFF0])
+        out = elfgen.patch(out, at + field, struct.pack("<Q", value))
+    return out, set(fields)
+
+
+def test_fuzz_the_dynamic_program_header():
+    """Seeded: PT_DYNAMIC's offset, address and size are only hints.  Parsing raises nothing but ParseError and
+    reads in chunks, and while p_vaddr still names the real array the packed relocations are always found, whatever
+    p_offset and p_filesz say (the loaders use neither)."""
+    import random
+
+    from jni_natives.core import relocs
+
+    seeds = [elfgen.make_library(packing=p).data for p in ("aps2-rela", "relr", "rela")]
+    kept = 0
+    for case in range(2000):
+        rng = random.Random(20261218 * 100003 + case)
+        which = rng.randrange(len(seeds))
+        data, fields = _patch_dynamic_header(seeds[which], rng)
+        if rng.random() < 0.3:
+            data = data + bytes(rng.randrange(256) for _ in range(rng.randrange(64)))
+        reads = []
+
+        def read(offset, size, data=data, reads=reads):
+            reads.append(size)
+            return data[offset:offset + size]
+
+        try:
+            info = elf.parse_elf(read, len(data))
+        except ParseError:
+            continue
+        assert len(info.dynamic) <= elf.MAX_DYNAMIC and max(reads) <= 16 * elf.DYNAMIC_CHUNK
+        image = elf.map_image(info, read)
+        overlay, _summary = relocs.overlay_for_elf(info, read, image, 0)
+        if which == 0 and 16 not in fields:
+            kept += 1
+            assert len(overlay) == 9, (case, fields)
+    assert kept >= 200

@@ -54,7 +54,9 @@ from the `JNI Native Map` logger.
   two callers up. A count smaller than the table selects its first entries;
   several calls may use one table. A `[className][table]` pointer pair in
   data gives a class for a table no resolved call names, labelled as
-  inferred.
+  inferred; when several tables lie back to back, each pair's class covers
+  the entries up to the next table a pair names (or the count stored right
+  after the pair).
 - **Exports.** `Java_` exports are decoded (`_1`, `_2`, `_3` and `_0xxxx`
   escapes, `__` long names; on 32-bit Windows `_Java_...@N`, in Mach-O
   `_Java_...`). An export that
@@ -223,8 +225,8 @@ the repository are skipped unless an environment variable turns them on:
 
 | Variable | Effect |
 |---|---|
-| `JNI_NATIVES_SAMPLES` | A directory: runs the core analysis over every ELF file below it and checks that it finishes without errors within the time limits. |
-| `JNI_NATIVES_PERF` | `1`: the fuzz tests bound every case at 50 ms of CPU time instead of 1 s. |
+| `JNI_NATIVES_SAMPLES` | A directory: runs the core analysis over every ELF file below it and checks that it finishes without errors (with `JNI_NATIVES_PERF` also set, within a CPU-time limit). |
+| `JNI_NATIVES_PERF` | `1`: turns on the CPU-time regression guards (50 ms per fuzz case, the fuzz module budget, and the scan, bind, relocation and sample-run limits); by default no elapsed time is asserted. |
 | `BN_PYTHON_API` | Binary Ninja's `python` directory: the API conformance test compares the stub with its sources (the usual install locations are tried without it). |
 
 ## License

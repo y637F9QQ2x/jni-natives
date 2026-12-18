@@ -1000,3 +1000,93 @@ def test_env_returned_through_the_get_env_out_parameter(form):
     (call,), _callers, _u = _calls(_onload(view))
     assert (call.site, call.clazz, call.methods, call.count) == (site, FindClassArg(ConstArg(0x500)), ConstArg(0x600),
                                                                  ConstArg(3))
+
+
+# --------------------------------------------------------------------------- long loops poll and report progress
+
+
+def test_view_symbols_reads_each_function_symbol_once_and_polls():
+    reads = []
+
+    class Counting(bn.CoreSymbol):
+        @property
+        def raw_name(self):
+            reads.append(self.address)
+            return super().raw_name
+
+    symbols = [Counting(bn.SymbolType.FunctionSymbol, 0x1000 + 4 * i, f"_ZN7helper{i}Ev", auto=True)
+               for i in range(5000)]
+    symbols += [Counting(bn.SymbolType.FunctionSymbol, 0x100, "Java_a_B_c", auto=True),
+                Counting(bn.SymbolType.FunctionSymbol, 0x200, "jniRegisterNativeMethods", auto=True),
+                Counting(bn.SymbolType.FunctionSymbol, 0x300, "JNI_OnLoad", auto=True)]
+    imported = [bn.CoreSymbol(bn.SymbolType.ImportedFunctionSymbol, 0x400 + 4 * i, f"import{i}") for i in range(3000)]
+
+    class View(bn.BinaryView):
+        def get_symbols_of_type(self, sym_type, start=None, length=None, namespace=None):
+            if sym_type == bn.SymbolType.FunctionSymbol:
+                return list(symbols)
+            return list(imported) if sym_type == bn.SymbolType.ImportedFunctionSymbol else []
+
+    view = View(b"\0" * 16, arch=bn.Architecture("aarch64", 8))
+    progress = []
+    found = adapter.view_symbols(view, progress=progress.append, cancelled=lambda: False)
+    assert [(e.address, e.class_name, e.method) for e in found.exports] == [(0x100, "a/B", "c")]
+    assert found.onload == [0x300] and list(found.wrappers) == [0x200]
+    assert sorted(reads) == sorted(s.address for s in symbols)  # read once, not again for the wrapper pass
+    assert progress[-1] == f"Reading symbols ({4 * 1024}/{len(symbols)})" and len(progress) == 4
+    with pytest.raises(AnalysisCancelled):
+        adapter.view_symbols(view, cancelled=lambda: True)
+    polls = []
+    adapter.view_symbols(view, cancelled=lambda: polls.append(1) and False)
+    assert len(polls) >= 2 * len(symbols) // adapter.SYMBOL_STEP + len(imported) // adapter.SYMBOL_STEP
+
+
+def _large_table_map(count):
+    """One table of ``count`` entries that share a name, a signature and a function (a record gives the class)."""
+    from elfgen import table_image
+    from jni_natives.core.model import RegistrationRecord
+
+    image, table, _where = table_image([("m", "(I)V", 0x10)] * count, extra_strings=["a/B"])
+    tables = find_tables(image, None).tables
+    return build_map(image, tables, records=[RegistrationRecord(0x9000, "a/B", table)])
+
+
+def test_one_large_table_is_applied_with_polls_and_progress():
+    count = 2000
+    nmap = _large_table_map(count)
+    assert len(nmap.tables) == 1 and len(nmap.tables[0].entries) == count
+    platform = bn.Platform("linux-aarch64", bn.Architecture("aarch64", 8))
+    view = bn.BinaryView(b"\0" * 0x8000, platform=platform)
+    progress = []
+    summary = adapter.apply_map(view, nmap, adapter.ApplyOptions(), progress=progress.append)
+    assert summary.data_refs == 3 * count and not summary.cancelled
+    assert f"Applying (256/{count} table entries)" in progress and f"Applying (1792/{count} table entries)" in progress
+    view = bn.BinaryView(b"\0" * 0x8000, platform=platform)
+    seen = []
+
+    def cancel():
+        seen.append(len(view.data_refs))
+        return len(seen) >= 2
+
+    summary = adapter.apply_map(view, nmap, adapter.ApplyOptions(), cancelled=cancel)
+    assert summary.cancelled and summary.reverted and view.reverted == 1
+    assert 0 < seen[-1] < 3 * count  # cancelled inside the table, not after all of it
+    assert view.data_refs == [] and view.comments == {} and view.data_vars == {}
+
+
+def test_unresolved_calls_are_commented_with_polls():
+    import dataclasses
+
+    from jni_natives.core.model import Unresolved
+
+    view = bn.BinaryView(b"\0" * 0x1000)
+    func = view.add_fake_function(0x400)
+    nmap = build_map(adapter.image_from_view(view), ())
+    nmap = dataclasses.replace(nmap, unresolved=tuple(Unresolved(0x400 + 4 * i, 0x400, "table unknown (x)")
+                                                      for i in range(200)))
+    calls = []
+    summary = adapter.apply_map(view, nmap, adapter.ApplyOptions(),
+                                cancelled=lambda: calls.append(1) or len(calls) >= 2)
+    assert summary.cancelled and summary.reverted and func.comments == {}
+    summary = adapter.apply_map(view, nmap, adapter.ApplyOptions())
+    assert summary.comments == 200 and not summary.cancelled

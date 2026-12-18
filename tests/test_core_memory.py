@@ -149,3 +149,72 @@ def test_overlay_from_arrays_sorts_and_keeps_the_last_value_of_a_slot():
         RelocOverlay.from_arrays(array("Q", [1]), array("Q"))
     with pytest.raises(ValueError):
         RelocOverlay.from_arrays(array("Q"), array("Q"), ptrsize=2)
+
+
+# --------------------------------------------------------------------------- large overlays: chunked sorts, polling
+
+
+def _shuffled_overlay_inputs(count: int, seed: int, spread: int):
+    import random
+
+    rng = random.Random(seed)
+    addrs = [8 * rng.randrange(spread) for _ in range(count)]  # many repeated addresses, in no order
+    values = [rng.randrange(1 << 64) for _ in range(count)]
+    implicit = [8 * rng.randrange(spread + spread // 2) for _ in range(count // 2)]
+    return addrs, values, implicit
+
+
+def _check_overlay(overlay, addrs, values, implicit, delta, mask):
+    expected = {}
+    for addr, value in zip(addrs, values):
+        expected[addr] = value & mask  # of repeated addresses the last value wins
+    only_implicit = set(implicit) - set(expected)
+    assert len(overlay) == len(expected) + len(only_implicit)
+    assert all(overlay.lookup(addr, 0) == value for addr, value in expected.items())
+    assert all(overlay.lookup(addr, 1) == (1 + delta) & mask for addr in only_implicit)
+    assert list(overlay._exp_addr) == sorted(expected) and list(overlay._imp_addr) == sorted(only_implicit)
+
+
+@pytest.mark.parametrize("ptrsize", [8, 4])
+def test_a_shuffled_overlay_is_sorted_in_bounded_chunks_and_polls(monkeypatch, ptrsize):
+    from array import array
+
+    from jni_natives.core import memory
+    from jni_natives.core.errors import AnalysisCancelled
+
+    monkeypatch.setattr(memory, "SORT_CHUNK", 97)
+    sizes = []
+
+    def counting(items, **kwargs):
+        out = sorted(items, **kwargs)
+        sizes.append(len(out))
+        return out
+
+    monkeypatch.setattr(memory, "sorted", counting, raising=False)
+    addrs, values, implicit = _shuffled_overlay_inputs(5000, ptrsize, 1500)
+    polls = []
+    overlay = RelocOverlay.from_arrays(array("Q", addrs), array("Q", values), array("Q", implicit), delta=0x40,
+                                       ptrsize=ptrsize, should_cancel=lambda: polls.append(1) and False)
+    _check_overlay(overlay, addrs, values, implicit, 0x40, (1 << (8 * ptrsize)) - 1)
+    assert sizes and max(sizes) <= 97 and len(sizes) >= (5000 + 2500) // 97  # no sort over the whole overlay
+    assert len(polls) >= len(sizes) + 5000 // memory.CANCEL_STEP
+    with pytest.raises(AnalysisCancelled):
+        RelocOverlay.from_arrays(array("Q", addrs), array("Q", values), array("Q", implicit), ptrsize=ptrsize,
+                                 should_cancel=lambda: True)
+    calls = []
+    with pytest.raises(AnalysisCancelled):  # the merge is polled too, not only the chunk sorts
+        RelocOverlay.from_arrays(array("Q", addrs), array("Q", values), ptrsize=ptrsize,
+                                 should_cancel=lambda: calls.append(1) or len(calls) > len(addrs) // 97 + 2)
+
+
+def test_an_overlay_larger_than_one_sort_chunk_keeps_the_last_value():
+    from array import array
+
+    from jni_natives.core import memory
+
+    addrs, values, implicit = _shuffled_overlay_inputs(memory.SORT_CHUNK + 4096, 11, memory.SORT_CHUNK // 2)
+    polls = []
+    overlay = RelocOverlay.from_arrays(array("Q", addrs), array("Q", values), array("Q", implicit), delta=-8,
+                                       should_cancel=lambda: polls.append(1) and False)
+    _check_overlay(overlay, addrs, values, implicit, -8, (1 << 64) - 1)
+    assert len(polls) >= len(addrs) // memory.CANCEL_STEP

@@ -298,8 +298,12 @@ def find_registration_records(image: MemoryImage, ranges: Optional[Sequence[Tupl
                               notes: Optional[List[str]] = None) -> Tuple[RegistrationRecord, ...]:
     """Data records ``[className ptr][table ptr]``: a class-name pointer right before a pointer to a table.
 
-    Class names are read once per pointer (failures included); when the
-    scan stops at ``max_bytes`` a note is added to ``notes``.
+    ``table_starts`` are the addresses a record may point at (the entries of
+    the scanned tables).  At most one record per target is kept: the first,
+    at the lowest address (the one the map uses), so the result is never
+    longer than ``table_starts``.  Class names are read once per pointer
+    (failures included); when the scan stops at ``max_bytes`` a note is
+    added to ``notes``.
     """
     starts = frozenset(table_starts)
     if not starts:
@@ -307,6 +311,7 @@ def find_registration_records(image: MemoryImage, ranges: Optional[Sequence[Tupl
     cache = cache if cache is not None else ScanCache(image)
     size = image.ptrsize
     found: Dict[int, RegistrationRecord] = {}
+    hinted: Set[int] = set()
     scanned = 0
     for _region, lo, hi in image.ranges_in(ranges):
         for start, values in image.windows(lo, hi, WINDOW_SLOTS):
@@ -320,11 +325,11 @@ def find_registration_records(image: MemoryImage, ranges: Optional[Sequence[Tupl
             for index in range(1, len(values)):
                 if not index % CANCEL_SLOTS:
                     _check(should_cancel)
-                if values[index] in starts:
+                target = values[index]
+                if target in starts and target not in hinted:  # only the first record of a target is used
                     addr = start + (index - 1) * size
-                    if addr in found:
-                        continue
                     name = cache.class_name(values[index - 1])
                     if name is not None:
-                        found[addr] = RegistrationRecord(addr, name, values[index])
+                        found[addr] = RegistrationRecord(addr, name, target)
+                        hinted.add(target)
     return tuple(found[a] for a in sorted(found))

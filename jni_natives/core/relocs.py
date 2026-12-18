@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import struct
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from types import MappingProxyType
 from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -158,7 +158,10 @@ def decode_aps2(data: bytes, rela: bool, is64: bool, limit: int = DEFAULT_LIMIT)
             yield Reloc((first.offset + index * step) & mask, first.rtype, first.sym, first.addend)
 
 
-def _relr_addresses(data: bytes, ptrsize: int, big_endian: bool, limit: int) -> Iterator[int]:
+def _relr_addresses(data: bytes, ptrsize: int, big_endian: bool, limit: int,
+                    should_cancel: Optional[Callable[[], bool]] = None) -> Iterator[int]:
+    """The addresses of a RELR table; ``should_cancel`` is polled every :data:`CANCEL_STEP` words, whether or not
+    a word relocates anything (a run of empty bitmaps yields nothing for a long time)."""
     if ptrsize not in (4, 8):
         raise ValueError(f"unsupported pointer size {ptrsize!r}")
     if len(data) % ptrsize:
@@ -169,6 +172,8 @@ def _relr_addresses(data: bytes, ptrsize: int, big_endian: bool, limit: int) -> 
     base: Optional[int] = None
     produced = 0
     for index in range(len(data) // ptrsize):
+        if should_cancel is not None and index and not index % CANCEL_STEP and should_cancel():
+            raise AnalysisCancelled("cancelled")
         word = reader.word(ptrsize)
         if not word & 1:
             if produced >= limit:
@@ -193,9 +198,11 @@ def _relr_addresses(data: bytes, ptrsize: int, big_endian: bool, limit: int) -> 
         base += bits * ptrsize
 
 
-def decode_relr(data: bytes, ptrsize: int, big_endian: bool = False, limit: int = DEFAULT_LIMIT) -> array:
-    """The addresses a RELR table relocates, as ``array('Q')``."""
-    return array("Q", _relr_addresses(data, ptrsize, big_endian, limit))
+def decode_relr(data: bytes, ptrsize: int, big_endian: bool = False, limit: int = DEFAULT_LIMIT,
+                should_cancel: Optional[Callable[[], bool]] = None) -> array:
+    """The addresses a RELR table relocates, as ``array('Q')`` (``should_cancel`` is polled every
+    :data:`CANCEL_STEP` words)."""
+    return array("Q", _relr_addresses(data, ptrsize, big_endian, limit, should_cancel))
 
 
 def decode_rel_table(data: bytes, rela: bool, is64: bool, big_endian: bool = False,
@@ -267,19 +274,47 @@ class _SlotBits:
         return True
 
 
-def _visits(view0: int, step: int, repeat: int, mask: int, ptrsize: int, spans: Sequence[Tuple[int, int]]
-            ) -> List[range]:
-    """The indexes of a stretch whose address may be a mapped slot (the others are outside the image).
+class _Spans:
+    """The first (``los``) and last (``his``) pointer slot address of every region of an image, both increasing
+    (the regions of a :class:`MemoryImage` are sorted and do not overlap)."""
+
+    def __init__(self, image: MemoryImage) -> None:
+        ptrsize = image.ptrsize
+        spans = [(region.start, region.end - ptrsize) for region in image.regions if len(region.data) >= ptrsize]
+        self.los = [lo for lo, _hi in spans]
+        self.his = [hi for _lo, hi in spans]
+
+    def holds(self, addr: int) -> bool:
+        """``addr`` is the address of a pointer slot inside a region (one binary search)."""
+        index = bisect_right(self.los, addr) - 1
+        return index >= 0 and addr <= self.his[index]
+
+
+def _visits(view0: int, step: int, repeat: int, mask: int, spans: _Spans) -> Tuple[List[range], int]:
+    """The indexes of a stretch whose address may be a mapped slot (the others are outside the image), and the
+    number of spans or indexes looked at.
 
     ``view0`` is the view address of relocation 0 and ``step`` the signed
-    offset step; ``spans`` are the first and last slot address of every
-    region.  A stretch that wraps around the address space is visited whole.
+    offset step.  A stretch that wraps around the address space is visited
+    whole.  Only the regions between the first and the last address of the
+    stretch are looked at (two binary searches), and when the stretch has
+    fewer relocations than there are such regions, each of its addresses is
+    looked up instead: a stretch costs ``O(log R + min(repeat, R))``, so a
+    source costs at most its relocation count times ``log R``.
     """
     last = view0 + (repeat - 1) * step
     if not 0 <= last <= mask:
-        return [range(repeat)]
+        return [range(repeat)], 1
+    low, high = (view0, last) if step > 0 else (last, view0)
+    first = bisect_left(spans.his, low)  # the first region whose last slot is not below the stretch
+    end = bisect_right(spans.los, high)  # the regions before ``end`` start at or below its top
+    if end <= first:
+        return [], 1
+    if end - first > repeat:
+        return [range(index, index + 1) for index in range(repeat) if spans.holds(view0 + index * step)], repeat
     out = []
-    for lo, hi in spans:
+    for position in range(first, end):
+        lo, hi = spans.los[position], spans.his[position]
         if step > 0:
             first_index = max(0, -((view0 - lo) // step))
             last_index = min(repeat - 1, (hi - view0) // step)
@@ -289,7 +324,7 @@ def _visits(view0: int, step: int, repeat: int, mask: int, ptrsize: int, spans: 
             last_index = min(repeat - 1, (view0 - lo) // back)
         if first_index <= last_index:
             out.append(range(first_index, last_index + 1))
-    return out
+    return out, end - first
 
 
 def build_overlay(info: ElfInfo, blobs: Sequence[PackedBlob], view_ptr_cb: Callable[[int], Optional[int]],
@@ -381,17 +416,19 @@ def build_overlay(info: ElfInfo, blobs: Sequence[PackedBlob], view_ptr_cb: Calla
     if symbols.refused:
         notes.append(f"relocations name more than {MAX_SYMBOLS} dynamic symbols; {symbols.refused} relocations "
                      "against the others were skipped")
-    overlay = RelocOverlay.from_arrays(exp_addrs_all, exp_values_all, implicit, delta=delta, ptrsize=ptrsize)
+    overlay = RelocOverlay.from_arrays(exp_addrs_all, exp_values_all, implicit, delta=delta, ptrsize=ptrsize,
+                                       should_cancel=should_cancel)
     return overlay, RelocSummary(tuple(sources), delta, tuple(notes))
 
 
-def _stretches(blob: PackedBlob, info: ElfInfo, rel_type: int, is_rela: bool, limit: int) -> Iterator[Stretch]:
+def _stretches(blob: PackedBlob, info: ElfInfo, rel_type: int, is_rela: bool, limit: int,
+               should_cancel: Optional[Callable[[], bool]] = None) -> Iterator[Stretch]:
     if blob.kind.startswith("APS2"):
         return _aps2_stretches(blob.data, is_rela, info.is64, limit)
     if blob.kind in ("RELA", "REL"):
         return ((reloc, 1, 0) for reloc in decode_rel_table(blob.data, is_rela, info.is64, info.big_endian, limit))
     return ((Reloc(addr, rel_type, 0, 0), 1, 0)
-            for addr in _relr_addresses(blob.data, info.ptrsize, info.big_endian, limit))
+            for addr in _relr_addresses(blob.data, info.ptrsize, info.big_endian, limit, should_cancel))
 
 
 def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolute: frozenset, image: MemoryImage,
@@ -409,7 +446,7 @@ def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolut
     imp_addrs = array("Q")
     imp_links = array("Q")
     slots = _SlotBits(image)
-    spans = [(region.start, region.end - ptrsize) for region in image.regions if len(region.data) >= ptrsize]
+    spans = _Spans(image)
 
     def take(addr: int, link: int, reloc: Reloc) -> Optional[str]:
         """Add the relocation of the slot at view address ``addr`` (link address ``link``), or say why not."""
@@ -446,11 +483,12 @@ def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolut
             skipped[reason] = skipped.get(reason, 0) + number
 
     count = 0
-    steps = 0
+    steps = 0  # relocations walked one at a time (what the budget limits)
+    looked = 0  # stretch work since the last cancellation check (stretches, and the regions or indexes they looked at)
     budget = BUDGET_FACTOR * image.slot_count + BUDGET_SLACK
     stopped = False
     try:
-        for first, repeat, step in _stretches(blob, info, min(relative), is_rela, limit):
+        for first, repeat, step in _stretches(blob, info, min(relative), is_rela, limit, should_cancel):
             view0 = (first.offset + delta) & mask
             if repeat == 1 or not step:
                 steps += 1
@@ -464,9 +502,16 @@ def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolut
                 skip(reason)
                 skip(reason or "repeated slot", repeat - 1)  # a stretch with no step relocates one slot
                 continue
+            # a stretch that misses the image walks nothing, so it is counted here (and polled) on its own
+            looked += 1
+            if looked >= CANCEL_STEP:
+                looked = 0
+                if should_cancel is not None and should_cancel():
+                    raise AnalysisCancelled("cancelled")
             count += repeat
             signed = step - (mask + 1) if step >= half else step
-            visits = _visits(view0, signed, repeat, mask, ptrsize, spans)
+            visits, cost = _visits(view0, signed, repeat, mask, spans)
+            looked += cost
             skip("outside the image", repeat - sum(len(indexes) for indexes in visits))
             for indexes in visits:
                 for index in indexes:

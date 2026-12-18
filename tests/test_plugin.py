@@ -288,6 +288,36 @@ def test_register_is_idempotent():
         plugin._REGISTERED = True
 
 
+def test_records_are_searched_for_every_table_entry(monkeypatch):
+    """A scanned run can hold several tables back to back, so a [class name][table] record may point at any entry
+    of it, not only at the run's first."""
+    view = fixture_view()
+    targets = []
+    real = plugin.find_registration_records
+
+    def recording(image, ranges, table_starts, **kwargs):
+        targets.append(list(table_starts))
+        return real(image, ranges, table_starts, **kwargs)
+
+    monkeypatch.setattr(plugin, "find_registration_records", recording)
+    task = plugin.show_report_command(view)
+    assert task.completed and targets == [[0x84A8, 0x84A8 + 24, 0x84A8 + 48]]
+
+
+def test_both_tasks_read_symbols_with_cancellation_and_progress(monkeypatch):
+    view = fixture_view()
+    seen = []
+    real = adapter.view_symbols
+
+    def recording(bv, named_by_plugin=(), **kwargs):
+        seen.append(kwargs)
+        return real(bv, named_by_plugin, **kwargs)
+
+    monkeypatch.setattr(adapter, "view_symbols", recording)
+    assert plugin.show_report_command(view).completed and plugin.map_table_here(view, 0x84A8).completed
+    assert len(seen) == 2 and all(callable(k.get("cancelled")) and callable(k.get("progress")) for k in seen)
+
+
 def test_map_table_here_follows_a_registration_helper_and_keeps_to_its_table():
     """``registerNativeMethods(env, "cls", gMethods, NELEM(gMethods))`` through an unnamed static helper."""
     view = fixture_view(onload=False)

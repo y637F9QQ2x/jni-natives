@@ -29,7 +29,7 @@ __all__ = [
 ReadCallback = Callable[[int, int], bytes]
 
 MAX_PHNUM = 4096
-#: Dynamic entries read at most (the table ends at ``DT_NULL`` anyway; a larger ``p_filesz`` is clamped).
+#: Dynamic entries read at most (the table ends at ``DT_NULL``; like the loaders, ``p_filesz`` is not a bound).
 MAX_DYNAMIC = 65536
 #: Dynamic entries read per call of the read callback.
 DYNAMIC_CHUNK = 512
@@ -160,7 +160,7 @@ def parse_elf(read_cb: ReadCallback, file_size: int) -> ElfInfo:
     table = ByteReader(read_exact(read_cb, phoff, phnum * expected, file_size) if phnum else b"", big_endian=big,
                        base=phoff)
     loads: List[Segment] = []
-    dynamic_at: Optional[Tuple[int, int]] = None
+    dynamic_at: Optional[Tuple[int, int, int]] = None
     for _ in range(phnum):
         p_type = table.u32()
         if is64:
@@ -173,38 +173,102 @@ def parse_elf(read_cb: ReadCallback, file_size: int) -> ElfInfo:
                 filesz = max(0, min(filesz, memsz, file_size - offset)) if offset <= file_size else 0
             loads.append(Segment(vaddr, offset, filesz, memsz, flags, align))
         elif p_type == PT_DYNAMIC and dynamic_at is None:
-            dynamic_at = (offset, filesz)
+            dynamic_at = (offset, vaddr, filesz)
     loads.sort(key=_VADDR)
     dynamic: Dict[int, int] = {}
     notes: List[str] = []
     if dynamic_at is not None:
-        offset, filesz = dynamic_at
-        entsize = 2 * word
-        count = min(filesz, max(0, file_size - offset)) // entsize if offset < file_size else 0
-        if count > MAX_DYNAMIC:
-            # the loader ignores p_filesz and stops at DT_NULL; a forged size must not hide the table
-            notes.append(f"PT_DYNAMIC claims {count} entries; at most {MAX_DYNAMIC} were read")
-            count = MAX_DYNAMIC
-        _read_dynamic(read_cb, offset, count, word, big, file_size, dynamic)
+        _dynamic_section(read_cb, tuple(loads), file_size, dynamic_at, word, big, dynamic, notes)
     return ElfInfo(is64, big, machine, elf_type, tuple(loads), MappingProxyType(dynamic), file_size, tuple(notes))
 
 
+def _dynamic_section(read_cb: ReadCallback, loads: Tuple[Segment, ...], file_size: int,
+                     header: Tuple[int, int, int], word: int, big: bool, dynamic: Dict[int, int],
+                     notes: List[str]) -> None:
+    """Read the dynamic array the way bionic and glibc find it: at ``p_vaddr`` (through the ``PT_LOAD``
+    segments), up to ``DT_NULL``.
+
+    ``p_offset`` is used only when ``p_vaddr`` is not file-backed, and
+    ``p_filesz`` bounds nothing (the loaders ignore both): the array is read
+    up to the file-backed end of its segment (or of the file) and at most
+    :data:`MAX_DYNAMIC` entries.  A ``p_filesz`` or ``p_offset`` that
+    disagrees with what was read is noted.
+    """
+    p_offset, p_vaddr, p_filesz = header
+    entsize = 2 * word
+    span = _file_span(loads, file_size, p_vaddr, entsize)
+    if span is not None:
+        offset, end = span
+    elif p_offset < file_size:
+        offset, end = p_offset, file_size
+    else:
+        return
+    # what p_filesz claims, kept as the note always said it (the array is read up to DT_NULL regardless)
+    claimed = min(p_filesz, max(0, file_size - p_offset)) // entsize if p_offset < file_size else 0
+    count = max(0, end - offset) // entsize
+    if claimed > MAX_DYNAMIC:
+        notes.append(f"PT_DYNAMIC claims {claimed} entries; at most {MAX_DYNAMIC} were read")
+    count = min(count, MAX_DYNAMIC)
+    read, ended, repeated = _read_dynamic(read_cb, offset, count, word, big, file_size, dynamic)
+    if not ended and read == MAX_DYNAMIC and claimed <= MAX_DYNAMIC:
+        notes.append(f"PT_DYNAMIC has no DT_NULL in its first {MAX_DYNAMIC} entries; at most {MAX_DYNAMIC} were read")
+    if span is not None and offset != p_offset:
+        notes.append(f"PT_DYNAMIC's p_offset {p_offset:#x} is not the file offset {offset:#x} of its address "
+                     f"{p_vaddr:#x}; the array at the address was read, as the loaders do")
+    if read * entsize > p_filesz:
+        notes.append(f"PT_DYNAMIC's p_filesz ({p_filesz} bytes) covers fewer than the {read} entries read; the "
+                     "array was read up to DT_NULL, as the loaders do")
+    if repeated:
+        names = ", ".join(f"DT_{_DT_NAMES[tag]}" for tag in sorted(repeated))
+        notes.append(f"dynamic tags that appear more than once (the last value is used, as the loaders do): {names}")
+
+
+#: Dynamic tag value -> name, for the tags the overlay reads.
+_DT_NAMES = MappingProxyType({value: name for name, value in DT.items() if name != "NULL"})
+
+
 def _read_dynamic(read_cb: ReadCallback, offset: int, count: int, word: int, big: bool, file_size: int,
-                  dynamic: Dict[int, int]) -> None:
-    """Read at most ``count`` dynamic entries at ``offset``, in chunks, up to ``DT_NULL``."""
+                  dynamic: Dict[int, int]) -> Tuple[int, bool, frozenset]:
+    """Read at most ``count`` dynamic entries at ``offset``, in chunks, up to ``DT_NULL``.
+
+    A tag that appears more than once keeps its last value (bionic's
+    ``prelink_image`` and glibc's ``elf_get_dynamic_info`` assign each entry
+    in turn).  Returns the number of entries read (``DT_NULL`` included),
+    whether ``DT_NULL`` ended them, and the tags of :data:`DT` that appeared
+    more than once.
+    """
     entsize = 2 * word
     done = 0
+    repeated = set()
     while done < count:
         chunk = min(DYNAMIC_CHUNK, count - done)
         at = offset + done * entsize
         entries = ByteReader(read_exact(read_cb, at, chunk * entsize, file_size), big_endian=big, base=at)
-        for _ in range(chunk):
+        for position in range(chunk):
             tag = entries.word(word)
             value = entries.word(word)
             if tag == DT["NULL"]:
-                return
-            dynamic.setdefault(tag, value)
+                return done + position + 1, True, frozenset(repeated)
+            if tag in dynamic and tag in _DT_NAMES:
+                repeated.add(tag)
+            dynamic[tag] = value
         done += chunk
+    return done, False, frozenset(repeated)
+
+
+def _file_span(loads: Tuple[Segment, ...], file_size: int, vaddr: int, size: int) -> Optional[Tuple[int, int]]:
+    """``(file offset of vaddr, file offset where its segment's file-backed bytes end)`` when one ``PT_LOAD``
+    maps ``[vaddr, vaddr + size)`` from the file (see :func:`vaddr_to_offset`)."""
+    if size < 0:
+        return None
+    index = bisect.bisect_right(loads, vaddr, key=_VADDR) - 1
+    for position in range(index, max(-1, index - OVERLAP_LOOKBACK), -1):
+        segment = loads[position]
+        if vaddr + size <= segment.vaddr + segment.filesz:
+            offset = segment.offset + vaddr - segment.vaddr
+            if offset + size <= file_size:
+                return offset, min(segment.offset + segment.filesz, file_size)
+    return None
 
 
 def vaddr_to_offset(info: ElfInfo, vaddr: int, size: int = 1) -> Optional[int]:
@@ -214,16 +278,8 @@ def vaddr_to_offset(info: ElfInfo, vaddr: int, size: int = 1) -> Optional[int]:
     one; when segments overlap, at most :data:`OVERLAP_LOOKBACK` earlier ones
     are tried as well.
     """
-    if size < 0:
-        return None
-    index = bisect.bisect_right(info.loads, vaddr, key=_VADDR) - 1
-    for position in range(index, max(-1, index - OVERLAP_LOOKBACK), -1):
-        segment = info.loads[position]
-        if vaddr + size <= segment.vaddr + segment.filesz:
-            offset = segment.offset + vaddr - segment.vaddr
-            if offset + size <= info.file_size:
-                return offset
-    return None
+    span = _file_span(info.loads, info.file_size, vaddr, size)
+    return span[0] if span is not None else None
 
 
 def _blob(info: ElfInfo, read_cb: ReadCallback, kind: str, addr_tag: str, size_tag: str,

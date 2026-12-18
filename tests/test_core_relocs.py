@@ -565,3 +565,106 @@ def test_cancellation_is_polled_inside_a_stretch():
     with pytest.raises(AnalysisCancelled):
         relocs.build_overlay(info, [elf.PackedBlob("APS2 RELA", 0, blob)], lambda a: None, lambda a: None, image, 0,
                              should_cancel=lambda: True)
+
+
+# --------------------------------------------------------------------------- stretches that miss the image, RELR words
+
+
+def _missing_stretches(groups: int, start: int = 0x400000000000, delta: int = 8) -> bytes:
+    """``groups`` stretches of two relocations (offset delta and info grouped, no addend), all outside any image."""
+    group = elfgen.sleb(2) + elfgen.sleb(3) + elfgen.sleb(delta) + elfgen.sleb(1027)
+    return b"APS2" + elfgen.sleb(2 * groups) + elfgen.sleb(start) + group * groups
+
+
+def test_stretches_outside_the_image_are_polled_for_cancellation():
+    lib = elfgen.make_library(packing="aps2-rela")
+    info = elf.parse_elf(lib.read, len(lib.data))
+    image = elf.map_image(info, lib.read)
+    groups = 3 * relocs.CANCEL_STEP
+    blob = elf.PackedBlob("APS2 RELA", 0, _missing_stretches(groups))
+    with pytest.raises(AnalysisCancelled):
+        relocs.build_overlay(info, [blob], lambda a: None, lambda a: None, image, 0, should_cancel=lambda: True)
+    polls = []
+    overlay, summary = relocs.build_overlay(info, [blob], lambda a: None, lambda a: None, image, 0,
+                                            should_cancel=lambda: polls.append(1) and False)
+    assert not overlay and summary.sources[0].note == f"no usable slots; skipped outside the image x{2 * groups}"
+    assert len(polls) >= groups // relocs.CANCEL_STEP
+
+
+def _many_regions(count: int, gap: int = 0x1000, base: int = 0x100000, size: int = 8):
+    return MemoryImage([Region(base + gap * i, b"\0" * size, "", True, True) for i in range(count)], ptrsize=8)
+
+
+def test_many_regions_and_stretches_that_miss_them_bound_the_span_checks(monkeypatch):
+    """Thousands of PT_LOAD regions: a stretch looks only at the regions between its ends (two binary searches),
+    and at no more of them than it has relocations, so a source costs about its relocation count."""
+    regions = 4000
+    image = _many_regions(regions)
+    info = elf.ElfInfo(True, False, 183, 3, (), {}, 0)
+    low = 0x100000 - 0x10  # below the first region
+    jump = 0x1000 * regions + 0x100  # past the last one
+    pairs = 2000
+    # each pair of groups: two relocations past the image, then two at its ends (the second window spans every region)
+    there = elfgen.sleb(2) + elfgen.sleb(3) + elfgen.sleb(jump) + elfgen.sleb(1027)
+    back = elfgen.sleb(2) + elfgen.sleb(3) + elfgen.sleb(-jump) + elfgen.sleb(1027)
+    blob = b"APS2" + elfgen.sleb(4 * pairs) + elfgen.sleb(low) + (there + back) * pairs
+    real = relocs._visits
+    costs = []
+
+    def counting(*args):
+        visits, cost = real(*args)
+        costs.append(cost)
+        return visits, cost
+
+    monkeypatch.setattr(relocs, "_visits", counting)
+    polls = []
+    overlay, summary = relocs.build_overlay(info, [elf.PackedBlob("APS2 RELA", 0, blob)], lambda a: None,
+                                            lambda a: None, image, 0, should_cancel=lambda: polls.append(1) and False)
+    assert not overlay and summary.sources[0].note == f"no usable slots; skipped outside the image x{4 * pairs}"
+    assert len(costs) == 2 * pairs and sum(costs) <= 3 * len(costs)  # never one check per region
+    assert len(polls) >= len(costs) // relocs.CANCEL_STEP
+
+
+@pytest.mark.parametrize("step, repeat", [(0x700, 5), (-0x700, 5), (0x100, 64), (-0x100, 64), (0x80, 200),
+                                          (0x108, 40), (0x700, 1000)])
+def test_a_stretch_over_many_regions_matches_one_relocation_at_a_time(step, repeat):
+    """Both ways a stretch is matched with the regions (per region, or per relocation when it has fewer
+    relocations than the regions it spans) agree with decoding every relocation on its own."""
+    image = _many_regions(64, gap=0x100, base=0x10000, size=16)
+    info = elf.ElfInfo(True, False, 183, 3, (), {}, 0)
+    start = 0x10000 if step > 0 else 0x10000 + 0x100 * 63 + 8
+    items = [(start + i * step, 1027, 0, 0x1000) for i in range(repeat)]
+    single = elfgen.encode_aps2(items, True)
+    grouped = b"APS2" + elfgen.sleb(repeat) + elfgen.sleb(start - step) + elfgen.sleb(repeat) + elfgen.sleb(15) + \
+        elfgen.sleb(step) + elfgen.sleb(1027) + elfgen.sleb(0x1000)
+    results = []
+    for blob in (single, grouped):
+        overlay, summary = relocs.build_overlay(info, [elf.PackedBlob("APS2 RELA", 0, blob)], lambda a: None,
+                                                lambda a: None, image, 0)
+        covered = sorted(a for region in image.regions for a in range(region.start, region.end, 8)
+                         if overlay.covers(a))
+        results.append((covered, summary.sources[0].skipped))
+    assert results[0] == results[1] and results[0][0]
+
+
+@pytest.mark.parametrize("ptrsize", [8, 4])
+def test_empty_relr_bitmap_words_are_polled_for_cancellation(ptrsize):
+    """A RELR table of one address and then bitmap words with no bit set yields nothing for a long time; the words
+    themselves are counted for cancellation."""
+    lib = elfgen.make_library(packing="aps2-rela", is64=ptrsize == 8, machine=183 if ptrsize == 8 else 40)
+    info = elf.parse_elf(lib.read, len(lib.data))
+    image = elf.map_image(info, lib.read)
+    words = [0x1000] + [1] * (4 * relocs.CANCEL_STEP)
+    blob = b"".join(word.to_bytes(ptrsize, "little") for word in words)
+    with pytest.raises(AnalysisCancelled):
+        relocs.build_overlay(info, [elf.PackedBlob("RELR", 0, blob, ptrsize)], lambda a: None, lambda a: None,
+                             image, 0, should_cancel=lambda: True)
+    polls = []
+    relocs.build_overlay(info, [elf.PackedBlob("RELR", 0, blob, ptrsize)], lambda a: None, lambda a: None, image, 0,
+                         should_cancel=lambda: polls.append(1) and False)
+    assert len(polls) >= len(words) // relocs.CANCEL_STEP
+    polls.clear()
+    assert list(relocs.decode_relr(blob, ptrsize, should_cancel=lambda: polls.append(1) and False)) == [0x1000]
+    assert len(polls) >= len(words) // relocs.CANCEL_STEP
+    with pytest.raises(AnalysisCancelled):
+        relocs.decode_relr(blob, ptrsize, should_cancel=lambda: True)
