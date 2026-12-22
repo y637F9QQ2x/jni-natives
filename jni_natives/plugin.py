@@ -29,6 +29,9 @@ __all__ = ["COMMANDS", "MENU", "MapTask", "Options", "SETTINGS", "SETTINGS_GROUP
 MENU = "JNI Native Map"
 SETTINGS_GROUP = "jni_natives"
 
+#: Entries Map Table Here reads at most.
+TABLE_HERE_ENTRIES = 4096
+
 _REGISTERED = False
 _RUNNING: Set[object] = set()
 _RUNNING_LOCK = threading.Lock()
@@ -74,7 +77,9 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "default": 512,
         "minValue": 1,
         "maxValue": 4096,
-        "description": "Stop searching data sections for method tables after this many MiB.",
+        "description": ("Stop searching data sections for method tables after this many MiB. The view itself is read "
+                        "up to 512 MiB (and at most four times the file size plus 1 MiB), so a larger value has no "
+                        "further effect."),
     }),
 )
 _DEFAULTS = {name: props["default"] for name, props in SETTINGS}
@@ -198,12 +203,18 @@ class _Task(bn.BackgroundTaskThread):
         self.guard: Optional[object] = None
         self.completed = False
         self.cancelled_run = False
+        #: notes of the limits that left data out in this run (the map's counts are then lower bounds)
+        self.limit_notes: List[str] = []
 
     def _progress(self, text: str) -> None:
         self.progress = f"{MENU}: {text}"
 
     def _cancelled(self) -> bool:
         return bool(self.cancelled)
+
+    def _check(self) -> None:
+        if self._cancelled():
+            raise AnalysisCancelled("cancelled")
 
     def run(self) -> None:
         try:
@@ -225,7 +236,8 @@ class _Task(bn.BackgroundTaskThread):
 
     def _image(self) -> Tuple[MemoryImage, Optional[RelocSummary]]:
         self._progress("Reading the view")
-        image = adapter.image_from_view(self.bv)
+        image = adapter.image_from_view(self.bv, cancelled=self._cancelled, progress=self._progress,
+                                        notes=self.limit_notes)
         self._progress("Reading packed relocations")
         return adapter.relocation_overlay(self.bv, image, self._cancelled)
 
@@ -236,23 +248,25 @@ class _Task(bn.BackgroundTaskThread):
 
     def _build(self, image: MemoryImage, tables, symbols: adapter.ViewSymbols, functions=None,
                records=(), notes: Tuple[str, ...] = (), cache: Optional[ScanCache] = None,
-               keep: Optional[Callable[[ConcreteCall], bool]] = None) -> NativeMap:
+               keep: Optional[Callable[[ConcreteCall], bool]] = None, truncated: bool = False) -> NativeMap:
         cache = cache if cache is not None else ScanCache(image)
         calls, callers, unresolved = adapter.registration_calls(self.bv, tables, symbols, progress=self._progress,
-                                                                cancelled=self._cancelled, functions=functions)
+                                                                cancelled=self._cancelled, functions=functions,
+                                                                notes=self.limit_notes)
         concrete, more = instantiate(calls, callers)
         if keep is not None:
             concrete = tuple(call for call in concrete if keep(call))
         jlong = adapter.jlong_type(self.bv)
-        extra: List[str] = list(notes) + list(more)
+        extra: List[str] = list(self.limit_notes) + list(notes) + list(more)
         if jlong != "jlong":
             extra.append("the view's jlong is not 8 bytes wide, so int64_t is used for long (J) values")
         self._progress("Building the map")
         nmap = build_map(image, tables, concrete, unresolved, symbols.exports, records, image.ptrsize,
                          stdcall=adapter.is_pe_x86(self.bv), jlong_type=jlong, is_external=adapter.is_external(self.bv),
-                         notes=extra, should_cancel=self._cancelled, cache=cache)
+                         notes=extra, should_cancel=self._cancelled, cache=cache,
+                         truncated=truncated or bool(self.limit_notes) or bool(more))
         late = [note for note in cache.notes if note not in nmap.notes]
-        return dataclasses.replace(nmap, notes=nmap.notes + tuple(late)) if late else nmap
+        return dataclasses.replace(nmap, notes=nmap.notes + tuple(late), truncated=True) if late else nmap
 
     def _apply_and_report(self, nmap: NativeMap, relocs: Optional[RelocSummary], apply: bool, title: str,
                           report: bool) -> None:
@@ -265,9 +279,10 @@ class _Task(bn.BackgroundTaskThread):
                 raise AnalysisCancelled("cancelled")
             applied = summary.rows()
         named = sum(1 for m in nmap.methods if m.class_name is not None)
-        adapter.log("info", f"{_file_name(self.bv)}: {len(nmap.methods)} native methods ({named} with a class), "
-                            f"{len(nmap.tables)} tables, {len(nmap.registrations)} registrations, "
-                            f"{len(nmap.unresolved)} unresolved")
+        bound = "at least " if nmap.truncated else ""  # a limit cut the run short (see the report notes)
+        adapter.log("info", f"{_file_name(self.bv)}: {bound}{len(nmap.methods)} native methods ({named} with a "
+                            f"class), {bound}{len(nmap.tables)} tables, {bound}{len(nmap.registrations)} "
+                            f"registrations, {len(nmap.unresolved)} unresolved")
         if report:
             adapter.show_report(self.bv, title, markdown(nmap, relocs, applied, title),
                                 plaintext(nmap, relocs, applied, title))
@@ -301,7 +316,8 @@ class MapTask(_Task):
                                             notes=record_notes)
         symbols = self._symbols()
         self.nmap = nmap = self._build(image, result.tables, symbols, records=records,
-                                       notes=result.notes + tuple(record_notes), cache=cache)
+                                       notes=result.notes + tuple(record_notes), cache=cache,
+                                       truncated=result.truncated or bool(cache.notes))
         title = f"{MENU}: {_file_name(self.bv)}"
         self._apply_and_report(nmap, self.relocs, self.apply, title, report=not self.apply or self.options.show_report)
         self.completed = True
@@ -320,20 +336,30 @@ class TableHereTask(_Task):
         image, relocs = self._image()
         cache = ScanCache(image)
         try:
-            table = parse_table_at(image, self.address, None, lenient=True, max_entries=4096, origin="cursor",
-                                   cache=cache)
+            table = parse_table_at(image, self.address, None, lenient=True, max_entries=TABLE_HERE_ENTRIES,
+                                   origin="cursor", cache=cache)
         except ParseError as exc:
             _notify(f"No JNINativeMethod table at {self.address:#x}: {exc}", level="warn")
             return
+        capped = len(table.entries) >= TABLE_HERE_ENTRIES
+        if capped:
+            # the valid run may go on past the cap: say so rather than read the cap as the table's length
+            text = (f"the table at {self.address:#x} has at least {len(table.entries)} valid entries; read up to "
+                    f"the {TABLE_HERE_ENTRIES}-entry limit")
+            adapter.log("warn", text)
+            self.limit_notes.append(text)
         tables: Tuple[MethodTable, ...] = (table,)
         symbols = self._symbols()
         referencing = set()
-        for ref in self.bv.get_code_refs(table.address, 3 * image.ptrsize * len(table.entries)):
+        for count, ref in enumerate(self.bv.get_code_refs(table.address, 3 * image.ptrsize * len(table.entries))):
+            if not count % 1024:
+                self._check()
             start = getattr(getattr(ref, "function", None), "start", None)
             if isinstance(start, int):
                 referencing.add(start)
         # the code that references the table and what it calls (a registerNativeMethods-style helper)
-        functions = adapter.candidate_functions(self.bv, tables, adapter.ViewSymbols(), cancelled=self._cancelled)
+        functions = adapter.candidate_functions(self.bv, tables, adapter.ViewSymbols(), cancelled=self._cancelled,
+                                                notes=self.limit_notes)
         entries = frozenset(entry.address for entry in table.entries)
 
         def keep(call: ConcreteCall) -> bool:
@@ -342,7 +368,7 @@ class TableHereTask(_Task):
             return address in entries if address is not None else call.function in referencing
 
         nmap = self.nmap = self._build(image, tables, adapter.ViewSymbols([], [], symbols.wrappers),
-                                       functions=functions, cache=cache, keep=keep)
+                                       functions=functions, cache=cache, keep=keep, truncated=capped)
         title = f"{MENU}: table at {self.address:#x} in {_file_name(self.bv)}"
         self._apply_and_report(nmap, relocs, True, title, report=True)
         self.completed = True

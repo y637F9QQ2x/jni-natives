@@ -120,3 +120,14 @@ def test_no_value_from_the_binary_reaches_the_markdown_as_html():
     assert "<img" not in outside_code and "&lt;img/src=x/onerror=alert(1)&gt;" in text and "&amp; more" in text
     assert f"| 0x10 | `{hostile}.m(I)V; a/B.n()V` |" in text
     assert hostile in report.plaintext(nmap)  # plain text is shown as text, unescaped
+
+
+def test_counts_cut_short_by_a_limit_read_at_least():
+    rows = dict(report.summary_rows(_map(truncated=True)))
+    assert rows["Native methods"] == "at least 1" and rows["Method tables"] == "at least 1"
+    assert rows["Resolved registrations"] == "at least 1"
+    assert rows["Unresolved registrations"] == "1" and rows["Functions"] == "1"
+    assert "| Native methods | at least 1 |" in report.markdown(_map(truncated=True))
+    assert "at least 1" in report.plaintext(_map(truncated=True))
+    plain = dict(report.summary_rows(_map()))
+    assert plain["Native methods"] == "1" and "at least" not in report.markdown(_map())

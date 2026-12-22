@@ -1090,3 +1090,194 @@ def test_unresolved_calls_are_commented_with_polls():
     assert summary.cancelled and summary.reverted and func.comments == {}
     summary = adapter.apply_map(view, nmap, adapter.ApplyOptions())
     assert summary.comments == 200 and not summary.cancelled
+
+
+# --------------------------------------------------------------------------- limits are reported, reads can be cancelled
+
+
+def test_large_segments_are_read_in_pieces_with_cancellation_and_progress(monkeypatch):
+    data = bytes(range(256)) * 16
+    view = bn.BinaryView(data, start=0x1000, segments=[
+        bn.Segment(0x1000, len(data), bn.SegmentFlag.SegmentReadable)])
+    whole = adapter.image_from_view(view)
+    monkeypatch.setattr(adapter, "READ_CHUNK", 0x300)
+    reads = []
+    real = view.read
+
+    def counting(addr, length):
+        reads.append((addr, length))
+        return real(addr, length)
+
+    monkeypatch.setattr(view, "read", counting)
+    messages = []
+    pieces = adapter.image_from_view(view, progress=messages.append)
+    assert [r.data for r in pieces.regions] == [r.data for r in whole.regions] == [data]
+    assert len(reads) == 6 and max(length for _a, length in reads) == 0x300
+    assert messages and messages[0].startswith("Reading the view")
+    with pytest.raises(AnalysisCancelled):
+        adapter.image_from_view(view, cancelled=lambda: True)
+    polls = []
+
+    def late():  # cancelled while the large segment is read
+        polls.append(1)
+        return len(polls) > 2
+
+    with pytest.raises(AnalysisCancelled):
+        adapter.image_from_view(view, cancelled=late)
+
+
+def test_a_short_piece_ends_the_segment_as_one_read_would(monkeypatch):
+    data = b"\x22" * 0x1000
+    view = bn.BinaryView(data, start=0x1000, segments=[bn.Segment(0x1000, 0x2000, bn.SegmentFlag.SegmentReadable)])
+    monkeypatch.setattr(adapter, "READ_CHUNK", 0x300)
+    (region,) = adapter.image_from_view(view, max_bytes=0x4000).regions
+    assert region.data == bytes(view.read(0x1000, 0x2000)) == data
+
+
+def test_segments_past_the_image_limit_reach_the_notes():
+    view = bn.BinaryView(b"\x11" * 0x300, start=0x1000, segments=[
+        bn.Segment(0x1000, 0x100, bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentExecutable),
+        bn.Segment(0x1100, 0x200, bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable)])
+    notes = []
+    adapter.image_from_view(view, max_bytes=0x120, notes=notes)
+    assert notes == ["the view was read up to 0x120 bytes (the limit is 512 MiB and at most four times the file "
+                     "plus 1 MiB); 1 segments past it were not read"]
+    notes = []
+    adapter.image_from_view(view, notes=notes)
+    assert notes == []
+
+
+def test_a_relocation_source_cut_short_is_logged(monkeypatch):
+    view, _raw = a64_view()
+    image = adapter.image_from_view(view)
+    real = adapter.overlay_for_elf
+
+    def cut(*args, **kwargs):
+        overlay, summary = real(*args, **kwargs)
+        note = "APS2 RELA: truncated (at 0x10); only the first 3 relocations were decoded"
+        return overlay, adapter.RelocSummary(summary.sources, summary.delta, summary.notes + (note,))
+
+    monkeypatch.setattr(adapter, "overlay_for_elf", cut)
+    _image, summary = adapter.relocation_overlay(view, image)
+    assert summary.notes[-1].endswith("relocations were decoded")
+    assert any(level == "warn" and t.endswith("only the first 3 relocations were decoded") for level, t, _g in bn.LOG)
+
+
+def test_candidate_limits_are_logged_and_noted(monkeypatch):
+    view, raw = a64_view()
+    image, _summary = adapter.relocation_overlay(view, adapter.image_from_view(view))
+    tables = find_tables(image, adapter.scan_ranges(view)).tables
+    referencing = view.add_fake_function(0x4400)
+    view.add_code_ref(0x4404, 0x84A8 + 8, 0x4400)
+    for start in (0x4420, 0x4424, 0x4428):
+        view.add_fake_function(start)
+    referencing.callees = [0x4420, 0x4424, 0x4428]
+    onload = view.add_fake_function(0x4440)
+    onload.callees = [0x4420, 0x4424, 0x4428]
+    monkeypatch.setattr(adapter, "ONLOAD_FUNCTIONS", 2)
+    monkeypatch.setattr(adapter, "MAX_CANDIDATES", 2)
+    notes = []
+    found = adapter.candidate_functions(view, tables, adapter.ViewSymbols([], [0x4440], {}), notes=notes)
+    assert len(found) == 2
+    assert any("more functions that may register native methods were not read" in n for n in notes), notes
+    assert any("JNI_OnLoad was followed through 2 functions" in n for n in notes)
+    assert any("functions call more than 2 functions" in n for n in notes)
+    warned = [t for level, t, _g in bn.LOG if level == "warn"]
+    assert all(note in warned for note in notes)
+    # without a limit reached there is no note
+    monkeypatch.setattr(adapter, "ONLOAD_FUNCTIONS", 256)
+    monkeypatch.setattr(adapter, "MAX_CANDIDATES", 4096)
+    notes = []
+    adapter.candidate_functions(view, tables, adapter.ViewSymbols([], [0x4440], {}), notes=notes)
+    assert notes == []
+
+
+def _helper_with_callers(count):
+    view = bn.BinaryView(b"\x00" * 0x4000)
+    helper = jniviews.IL(view, 0x100, ("env", "methods"))
+    helper.call(helper.env_fn("env", 215), [helper.use("env", 0), helper.const(0), helper.use("methods", 0),
+                                            helper.const(1)])
+    for index in range(count):
+        caller = jniviews.IL(view, 0x400 + 0x100 * index, ("env",))
+        site = caller.call(caller.const_ptr(0x100), [caller.use("env", 0), caller.const_ptr(0xA00 + index)])
+        view.add_code_ref(site, 0x100, caller.func.start)
+    return view
+
+
+def test_reference_and_caller_limits_are_noted(monkeypatch):
+    view = _helper_with_callers(5)
+    monkeypatch.setattr(adapter, "MAX_REFS", 2)
+    notes = []
+    _calls_found, callers, _u = adapter.registration_calls(view, (), adapter.ViewSymbols(),
+                                                           functions=[view.get_function_at(0x100)], notes=notes)
+    assert len(callers[0x100]) == 2 and notes == ["1 helpers have more than 2 references; only the first 2 of each "
+                                                  "were read"]
+    monkeypatch.setattr(adapter, "MAX_REFS", 1024)
+    monkeypatch.setattr(adapter, "MAX_CALLERS", 3)
+    notes = []
+    _calls_found, callers, _u = adapter.registration_calls(view, (), adapter.ViewSymbols(),
+                                                           functions=[view.get_function_at(0x100)], notes=notes)
+    assert len(callers[0x100]) == 3 and notes == ["1 helpers have more than 3 callers; only the first 3 of each "
+                                                  "were followed"]
+    monkeypatch.setattr(adapter, "MAX_CALLERS", 5)  # exactly the limit: nothing is left out
+    notes = []
+    _calls_found, callers, _u = adapter.registration_calls(view, (), adapter.ViewSymbols(),
+                                                           functions=[view.get_function_at(0x100)], notes=notes)
+    assert len(callers[0x100]) == 5 and notes == []
+
+
+def test_callers_of_polls_cancellation():
+    view = _helper_with_callers(3)
+    evaluator = adapter._Evaluator(view, {})
+    with pytest.raises(AnalysisCancelled):
+        adapter.callers_of(view, evaluator, 0x100, lambda: True)
+    assert len(adapter.callers_of(view, evaluator, 0x100)) == 3
+
+
+def test_functions_whose_il_fails_are_listed_as_weak_unresolved(monkeypatch):
+    view = bn.BinaryView(b"\0" * 0x1000)
+    broken = view.add_fake_function(0x100)
+    broken.mlil_error = RuntimeError("no IL")
+    notes = []
+    calls, _c, unresolved = adapter.registration_calls(view, (), adapter.ViewSymbols(), functions=[broken],
+                                                       notes=notes)
+    assert calls == [] and len(unresolved) == 1
+    (item,) = unresolved
+    assert (item.site, item.function, item.weak) == (0x100, 0x100, True)
+    assert item.reason == "the IL of the function could not be read (no IL)"
+    assert notes == ["the IL of 1 functions could not be read; they are listed as unresolved"]
+    # an exception outside the IL read is listed the same way
+    other = bn.BinaryView(b"\0" * 0x1000)
+    il = jniviews.IL(other, 0x200, ("env",))
+    il.call(il.env_fn("env", 215), [il.use("env", 0), il.const(1), il.const(2), il.const(3)])
+
+    def explode(self, func):
+        raise RuntimeError("bad IL")
+
+    monkeypatch.setattr(adapter._Evaluator, "registrations", explode)
+    _calls_found, _c, unresolved = adapter.registration_calls(other, (), adapter.ViewSymbols(),
+                                                              functions=[other.get_function_at(0x200)])
+    assert [(u.site, u.weak) for u in unresolved] == [(0x200, True)] and "bad IL" in unresolved[0].reason
+
+
+def test_weak_unresolved_functions_get_no_comment():
+    view = bn.BinaryView(b"\0" * 0x1000)
+    broken = view.add_fake_function(0x100)
+    broken.mlil_error = RuntimeError("no IL")
+    _calls_found, _c, unresolved = adapter.registration_calls(view, (), adapter.ViewSymbols(), functions=[broken])
+    nmap = build_map(adapter.image_from_view(view), (), (), unresolved)
+    assert len(nmap.unresolved) == 1
+    summary = adapter.apply_map(view, nmap, adapter.ApplyOptions())
+    assert summary.comments == 0 and broken.comments == {}
+
+
+def test_il_read_limit_is_noted(monkeypatch):
+    view = bn.BinaryView(b"\0" * 0x1000)
+    il = jniviews.IL(view, 0x200, ("env",))
+    il.call(il.env_fn("env", 215), [il.use("env", 0), il.const(1), il.const(2), il.const(3)])
+    monkeypatch.setattr(adapter, "MAX_IL_INSTRUCTIONS", 0)
+    notes = []
+    adapter.registration_calls(view, (), adapter.ViewSymbols(), functions=[view.get_function_at(0x200)],
+                               notes=notes)
+    assert notes == ["the IL of 1 functions was read up to 0 instructions each; registration calls after that were "
+                     "not read"]

@@ -323,3 +323,40 @@ def test_read_helpers_without_a_cache_and_signature_first_bytes():
     assert cache.name(where[""]) is None and cache.class_name(where[""]) is None
     assert cache.name(0x99999) is None and cache.signature(0x99999) is None and cache.class_name(0x99999) is None
     assert cache.entry(-8) is None and cache.entry(-8) is None
+
+
+class _CountingImage:
+    """An image whose strings are all ``abcd``; counts the reads."""
+
+    def __init__(self) -> None:
+        self.reads = 0
+
+    def cstring(self, addr, limit):
+        self.reads += 1
+        return b"abcd"
+
+
+def test_strings_are_not_read_after_the_text_limit():
+    image = _CountingImage()
+    cache = scan.ScanCache(image, max_text=6)  # type: ignore[arg-type]
+    assert cache.text(0x10) == ("abcd", 4) and image.reads == 1
+    assert cache.text(0x20) is None and cache.exhausted and image.reads == 2
+    for addr in range(0x30, 0x30 + 100):
+        assert cache.text(addr) is None
+    assert image.reads == 2 and cache.notes
+    assert cache.text(0x10) == ("abcd", 4)  # what was decoded before the limit stays valid
+
+
+def test_function_pointers_between_two_code_regions_are_rejected():
+    """The inline range check and the interval check agree: a pointer into the data between two executable
+    regions is not code."""
+    image, table, _where = table_image(THREE + [("ok", "(I)V", DATA - CODE)])
+    assert [len(t.entries) for t in scan.find_tables(image, None).tables] == [3]
+    high = Region(0x7000000, b"\0" * 64, "high", True, False, True)
+    wide = MemoryImage(list(image.regions) + [high], ptrsize=8)
+    (found,) = scan.find_tables(wide, None).tables
+    assert found.address == table and len(found.entries) == 3
+    image, table, _where = table_image(THREE[:1] + [("hi", "(I)V", 0x7000010 - CODE)])
+    wide = MemoryImage(list(image.regions) + [high], ptrsize=8)
+    (found,) = scan.find_tables(wide, None).tables
+    assert [e.function for e in found.entries] == [CODE + 0x10, 0x7000010]

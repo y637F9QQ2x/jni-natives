@@ -668,3 +668,38 @@ def test_empty_relr_bitmap_words_are_polled_for_cancellation(ptrsize):
     assert len(polls) >= len(words) // relocs.CANCEL_STEP
     with pytest.raises(AnalysisCancelled):
         relocs.decode_relr(blob, ptrsize, should_cancel=lambda: True)
+
+
+def test_bad_data_after_the_first_relocations_keeps_the_decoded_prefix():
+    """A corrupt tail loses only the relocations after it, not the whole source (a cut-short APS2 blob)."""
+    lib = elfgen.make_library(packing="aps2-rela")
+    info = elf.parse_elf(lib.read, len(lib.data))
+    image = elf.map_image(info, lib.read)
+    items = [(lib.table + 8 * i, 1027, 0, 0x100 + i) for i in range(6)]
+    whole = elfgen.encode_aps2(items, True, True, [(3, 8), (3, 8)])
+    assert len(list(relocs.decode_aps2(whole, True, True))) == 6
+    cut = whole[:-1]  # the last addend of the second group is missing
+    with pytest.raises(ParseError):
+        list(relocs.decode_aps2(cut, True, True))
+    overlay, summary = relocs.build_overlay(info, [elf.PackedBlob("APS2 RELA", 0, cut)], lambda a: None,
+                                            lambda a: None, image, 0)
+    (source,) = summary.sources
+    assert source.count >= 3 and source.overlaid == source.count
+    assert "overlay used" in source.note and f"decoding stopped after {source.count} relocations" in source.note
+    assert any(note.startswith("APS2 RELA: ") and note.endswith(f"only the first {source.count} relocations were "
+                                                                 "decoded") for note in summary.notes)
+    patched = image.with_overlay(overlay)
+    assert [patched.ptr(lib.table + 8 * i) for i in range(3)] == [0x100, 0x101, 0x102]
+
+
+def test_the_decoded_prefix_is_still_checked_against_the_view():
+    """A prefix the view already holds is not overlaid (the sampling decides, as for a whole source)."""
+    lib = elfgen.make_library(packing="aps2-rela")
+    info = elf.parse_elf(lib.read, len(lib.data))
+    image = elf.map_image(info, lib.read)
+    items = [(lib.table + 8 * i, 1027, 0, 0x100 + i) for i in range(6)]
+    cut = elfgen.encode_aps2(items, True, True, [(3, 8), (3, 8)])[:-1]
+    overlay, summary = relocs.build_overlay(info, [elf.PackedBlob("APS2 RELA", 0, cut)],
+                                            lambda a: 0x100 + (a - lib.table) // 8, lambda a: None, image, 0)
+    (source,) = summary.sources
+    assert len(overlay) == 0 and source.applied_by_view and "decoding stopped after" in source.note

@@ -361,8 +361,8 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
               unresolved: Sequence[Unresolved] = (), exports: Sequence[ExportName] = (),
               records: Sequence[RegistrationRecord] = (), ptrsize: int = 8, stdcall: bool = False,
               jlong_type: str = "jlong", is_external: Optional[Callable[[int], bool]] = None,
-              notes: Sequence[str] = (), should_cancel: Cancel = None, cache: Optional[ScanCache] = None
-              ) -> NativeMap:
+              notes: Sequence[str] = (), should_cancel: Cancel = None, cache: Optional[ScanCache] = None,
+              truncated: bool = False) -> NativeMap:
     """The native method map: every method of every table and export, with its class, name and prototype.
 
     Overloaded methods (same class and name, different parameters) get JNI
@@ -375,10 +375,13 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
     from the one it points at up to the next entry with a record of its own,
     or for its count of entries when it has one.  ``should_cancel`` is
     polled once per registration call and every 1024 exports and functions;
-    ``cache`` is the run's :class:`.scan.ScanCache`.
+    ``cache`` is the run's :class:`.scan.ScanCache`.  ``truncated`` says a
+    limit cut the inputs short (the map's counts are then lower bounds); the
+    registration entry limit sets it too.
     """
     cache = cache if cache is not None else ScanCache(image)
     out_notes: List[str] = list(notes)
+    notes_before = len(out_notes)
     tables = list(tables)
     index = _entry_index(tables)
     hints: Dict[int, str] = {}
@@ -391,6 +394,7 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
     extra: Dict[int, MethodTable] = {}
     registrations, found = _registered(image, concrete_calls, index, hints, lost, extra, cache, out_notes,
                                        should_cancel)
+    truncated = truncated or len(out_notes) > notes_before  # the registration entry limit was reached
     registered = {item.entry.address for item in found}
     for table in tables:
         for entry, hint in zip(table.entries, _entry_hints(table, hints, counts)):
@@ -445,7 +449,7 @@ def build_map(image: MemoryImage, tables: Sequence[MethodTable], concrete_calls:
         out_notes.append(f"only the first {MAX_CONFLICTS} conflicts are listed ({conflicts.dropped} more)")
     all_tables = tuple(sorted(tables + list(extra.values()), key=lambda t: t.address))
     return NativeMap(tuple(final), all_tables, tuple(registrations), tuple(lost), tuple(exports),
-                     tuple(conflicts.items), tuple(out_notes))
+                     tuple(conflicts.items), tuple(out_notes), truncated)
 
 
 class _Prototypes:

@@ -341,3 +341,59 @@ def test_map_table_here_follows_a_registration_helper_and_keeps_to_its_table():
     assert [(r.table, r.class_name) for r in task.nmap.registrations] == [(0x84A8, CLASS)]
     assert task.nmap.unresolved == () and [t.address for t in task.nmap.tables] == [0x84A8]
     assert view.get_symbol_at(0x4484).name == "Java_com_example_jni_Native_add"
+
+
+# --------------------------------------------------------------------------- limits in the report
+
+
+def test_map_table_here_says_when_it_reached_its_entry_limit(monkeypatch):
+    view = fixture_view()
+    monkeypatch.setattr(plugin, "TABLE_HERE_ENTRIES", 2)
+    task = plugin.map_table_here(view, 0x84A8)
+    assert task.completed and len(task.nmap.tables[0].entries) == 2 and task.nmap.truncated
+    text = "the table at 0x84a8 has at least 2 valid entries; read up to the 2-entry limit"
+    assert text in task.nmap.notes and any(t == text for level, t, _g in bn.LOG if level == "warn")
+    markdown = bn.REPORTS[-1][2]
+    assert "| Native methods | at least 2 |" in markdown and "| Method tables | at least 1 |" in markdown
+    monkeypatch.setattr(plugin, "TABLE_HERE_ENTRIES", 4096)
+    task = plugin.map_table_here(view, 0x84A8)
+    assert not task.nmap.truncated and "| Native methods | 3 |" in bn.REPORTS[-1][2]
+
+
+def test_limits_reached_while_reading_reach_the_report(monkeypatch):
+    view = fixture_view()
+    monkeypatch.setattr(adapter, "MAX_IMAGE_BYTES", 0x200)  # the first segment is larger
+    task = plugin.show_report_command(view)
+    assert task.completed and task.nmap.truncated
+    assert any("segments past it were not read" in note for note in task.nmap.notes)
+    assert "at least" in bn.REPORTS[-1][2]
+    assert any("at least" in t for level, t, _g in bn.LOG if level == "info")
+
+
+def test_adapter_limit_notes_reach_the_map(monkeypatch):
+    view = fixture_view()
+    monkeypatch.setattr(adapter, "MAX_IL_INSTRUCTIONS", 0)
+    task = plugin.show_report_command(view)
+    assert task.completed and task.nmap.truncated
+    assert any("instructions each" in note for note in task.nmap.notes)
+
+
+def test_map_table_here_polls_cancellation_over_references(monkeypatch):
+    view = fixture_view()
+    for index in range(3000):
+        view.add_code_ref(0x4500 + index, 0x84A8, None)
+    polls = []
+    real = plugin.TableHereTask._check
+
+    def counting(self):
+        polls.append(1)
+        return real(self)
+
+    monkeypatch.setattr(plugin.TableHereTask, "_check", counting)
+    task = plugin.map_table_here(view, 0x84A8)
+    assert task.completed and len(polls) == 3
+
+
+def test_scan_limit_setting_names_the_view_read_limit():
+    scan = dict(plugin.SETTINGS)["maxScanMiB"]
+    assert "512 MiB" in scan["description"] and "four times the file size plus 1 MiB" in scan["description"]

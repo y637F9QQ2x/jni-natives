@@ -75,6 +75,8 @@ class ScanCache:
         """``(text, length in bytes)`` of the string at ``addr``, or ``None``."""
         if addr in self._text:
             return self._text[addr]
+        if self.exhausted:
+            return None  # the limit was reached: later strings are not read (nor cached)
         found: Optional[Tuple[str, int]] = None
         try:
             raw = self.image.cstring(addr, MAX_DESCRIPTOR)
@@ -205,6 +207,7 @@ def find_tables(image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]],
     mapped = _Bounds((r.start, r.end) for r in image.regions)
     code = _Bounds((r.start, r.end) for r in image.regions if r.executable)
     thumb = image.thumb
+    code_lo, code_hi = code.lo, code.hi
     entries: Dict[int, MethodEntry] = {}
     scanned = 0
     truncated = False
@@ -228,7 +231,9 @@ def find_tables(image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]],
                 if not index % CANCEL_SLOTS and index:
                     _check(should_cancel)
                 fn_ptr = values[index + 2]
-                if fn_ptr in code or (thumb and fn_ptr & 1 and fn_ptr - 1 in code):
+                # the inline range check rejects most slots without a method call
+                if (code_lo <= fn_ptr < code_hi and fn_ptr in code) or \
+                        (thumb and fn_ptr & 1 and code_lo <= fn_ptr - 1 < code_hi and fn_ptr - 1 in code):
                     name_ptr = values[index]
                     sig_ptr = values[index + 1]
                     if name_ptr in mapped and sig_ptr in mapped:

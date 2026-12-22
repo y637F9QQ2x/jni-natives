@@ -142,7 +142,30 @@ def _is_arm32(bv) -> bool:
     return view_arch(bv)[0] == 4 and (name.startswith("arm") or name.startswith("thumb"))
 
 
-def image_from_view(bv, max_bytes: Optional[int] = None) -> MemoryImage:
+#: Bytes read from the view in one call (cancellation is polled, and progress told, between two reads).
+READ_CHUNK = 16 << 20
+
+
+def _read_segment(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
+    """``bv.read(start, length)`` in :data:`READ_CHUNK` pieces; a short piece ends the segment (as one read
+    stops at the first unreadable byte)."""
+    if length <= READ_CHUNK:
+        return bytes(bv.read(start, length) or b"")
+    parts: List[bytes] = []
+    done = 0
+    while done < length:
+        _check_cancel(cancelled)
+        size = min(READ_CHUNK, length - done)
+        piece = bytes(bv.read(start + done, size) or b"")
+        parts.append(piece)
+        done += len(piece)
+        if len(piece) < size:
+            break
+    return b"".join(parts)
+
+
+def image_from_view(bv, max_bytes: Optional[int] = None, *, cancelled: Cancelled = None, progress: Progress = None,
+                    notes: Optional[List[str]] = None) -> MemoryImage:
     """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`.
 
     Only the file-backed start of a segment is read (its ``data_length``):
@@ -151,7 +174,9 @@ def image_from_view(bv, max_bytes: Optional[int] = None) -> MemoryImage:
     are read: by default :data:`MAX_IMAGE_BYTES`, and no more than four times
     the file plus 1 MiB (segments that map the same file bytes again and
     again cannot make the image larger); the segments past the limit are
-    skipped with a warning.
+    skipped with a warning, also added to ``notes``.  ``cancelled`` is polled
+    and ``progress`` told between segments and between the 16 MiB pieces of
+    a large one.
     """
     if max_bytes is None:
         reader = raw_reader(bv)
@@ -164,7 +189,9 @@ def image_from_view(bv, max_bytes: Optional[int] = None) -> MemoryImage:
               bool(getattr(s, "executable", False)), getattr(s, "data_length", None)) for s in segments]
     if not spans:
         spans = [(bv.start, bv.end, True, True, False, None)]
+    skipped = 0
     for start, end, readable, writable, executable, backed in spans:
+        _check_cancel(cancelled)
         length = end - start
         if isinstance(backed, int) and not isinstance(backed, bool) and 0 <= backed < length:
             length = backed
@@ -172,10 +199,16 @@ def image_from_view(bv, max_bytes: Optional[int] = None) -> MemoryImage:
             continue
         if total + length > max_bytes:
             log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not read")
+            skipped += 1
             continue
-        data = bv.read(start, length) or b""
+        if progress is not None:
+            progress(f"Reading the view ({total >> 20} of at most {max_bytes >> 20} MiB)")
+        data = _read_segment(bv, start, length, cancelled)
         total += len(data)
-        regions.append(Region(start, bytes(data), "", readable, writable, executable))
+        regions.append(Region(start, data, "", readable, writable, executable))
+    if skipped and notes is not None:
+        notes.append(f"the view was read up to {max_bytes:#x} bytes (the limit is {MAX_IMAGE_BYTES >> 20} MiB and "
+                     f"at most four times the file plus 1 MiB); {skipped} segments past it were not read")
     return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian, thumb=_is_arm32(bv))
 
 
@@ -290,6 +323,9 @@ def relocation_overlay(bv, image: MemoryImage, cancelled: Cancelled = None
     except ParseError as exc:
         return image, RelocSummary(notes=(f"the ELF headers could not be read ({exc}); packed relocations were "
                                           "not read",))
+    for note in summary.notes:
+        if note.endswith("relocations were decoded"):  # a source cut short by bad data (its prefix is kept)
+            log("warn", note)
     if notes:
         summary = RelocSummary(summary.sources, summary.delta, notes + summary.notes)
     return image.with_overlay(overlay), summary
@@ -416,35 +452,54 @@ def _function(ref) -> Optional[object]:
     return getattr(ref, "function", None)
 
 
-def _callees(bv, func, limit: int = ONLOAD_FUNCTIONS) -> List[object]:
+def _callees(bv, func, limit: Optional[int] = None, cut: Optional[Set[int]] = None) -> List[object]:
     """The functions ``func`` calls, each once (a callee called from many sites is looked up once), at most
-    ``limit``."""
+    ``limit`` (:data:`ONLOAD_FUNCTIONS`); ``func``'s start is added to ``cut`` when other callee addresses were
+    left unread."""
+    limit = ONLOAD_FUNCTIONS if limit is None else limit
     try:
         addresses = list(getattr(func, "callee_addresses", None) or [])
     except Exception as exc:  # no call information for this function
         log("debug", f"no callees for {getattr(func, 'start', 0):#x}: {exc}")
         return []
     out = []
-    for address in dict.fromkeys(a for a in addresses if isinstance(a, int)):
+    unique = list(dict.fromkeys(a for a in addresses if isinstance(a, int)))
+    for index, address in enumerate(unique):
         callee = bv.get_function_at(address)
         if callee is not None:
             out.append(callee)
             if len(out) >= limit:
+                if cut is not None and index + 1 < len(unique):
+                    cut.add(getattr(func, "start", 0))
                 break
     return out
 
 
+def _limit_notes(texts: Sequence[str], notes: Optional[List[str]]) -> None:
+    """Log each limit note at warn level and add it to ``notes``."""
+    for text in texts:
+        log("warn", text)
+        if notes is not None:
+            notes.append(text)
+
+
 def candidate_functions(bv, tables: Sequence[MethodTable], symbols: ViewSymbols, *,
-                        cancelled: Cancelled = None) -> List[object]:
+                        cancelled: Cancelled = None, notes: Optional[List[str]] = None) -> List[object]:
     """The functions whose IL is read, at most 4096: code that references a table and the functions it calls,
     ``JNI_OnLoad`` and its callees (three calls deep, at most 256 functions) and the callers of the registration
-    wrappers.  Every function is looked at once, however many references lead to it."""
+    wrappers.  Every function is looked at once, however many references lead to it.  A limit that leaves
+    functions out is logged at warn level and noted in ``notes``."""
     found: Dict[int, object] = {}
+    refused: Set[int] = set()
+    cut: Set[int] = set()
 
     def add(func) -> None:
         start = getattr(func, "start", None)
-        if isinstance(start, int) and start not in found and len(found) < MAX_CANDIDATES:
-            found[start] = func
+        if isinstance(start, int) and start not in found:
+            if len(found) < MAX_CANDIDATES:
+                found[start] = func
+            else:
+                refused.add(start)
 
     referencing: Dict[int, object] = {}
     for table in tables:
@@ -462,7 +517,7 @@ def candidate_functions(bv, tables: Sequence[MethodTable], symbols: ViewSymbols,
     for index, func in enumerate(list(referencing.values())[:MAX_CANDIDATES]):
         if not index % 64:
             _check_cancel(cancelled)
-        for callee in _callees(bv, func):
+        for callee in _callees(bv, func, cut=cut):
             add(callee)
     queue: Deque[Tuple[object, int]] = deque()
     queued: Set[int] = set()
@@ -479,11 +534,12 @@ def candidate_functions(bv, tables: Sequence[MethodTable], symbols: ViewSymbols,
         add(func)
         if depth >= ONLOAD_DEPTH:
             continue
-        for callee in _callees(bv, func):
+        for callee in _callees(bv, func, cut=cut):
             start = getattr(callee, "start", None)
             if isinstance(start, int) and start not in queued:
                 queued.add(start)
                 queue.append((callee, depth + 1))
+    left = len(queue)  # JNI_OnLoad callees past the ONLOAD_FUNCTIONS limit
     for address in symbols.wrappers:
         _check_cancel(cancelled)
         for count, ref in enumerate(bv.get_code_refs(address)):
@@ -492,6 +548,17 @@ def candidate_functions(bv, tables: Sequence[MethodTable], symbols: ViewSymbols,
             func = _function(ref)
             if func is not None:
                 add(func)
+    texts = []
+    if refused:
+        texts.append(f"the IL of at most {MAX_CANDIDATES} functions is read; {len(refused)} more functions that "
+                     "may register native methods were not read")
+    if left:
+        texts.append(f"JNI_OnLoad was followed through {ONLOAD_FUNCTIONS} functions; {left} more of its callees "
+                     "were not followed")
+    if cut:
+        texts.append(f"{len(cut)} functions call more than {ONLOAD_FUNCTIONS} functions; only the first "
+                     f"{ONLOAD_FUNCTIONS} callees of each were followed")
+    _limit_notes(texts, notes)
     return list(found.values())
 
 
@@ -536,6 +603,11 @@ class _Evaluator:
         self.by_offset = {offset: name for name, offset in self.slots.items()}
         self._il: Dict[int, Tuple[object, List]] = {}
         self._by_site: Dict[int, Dict[int, List]] = {}
+        # what the limits and failures of this run left out (reported once, by registration_calls)
+        self.il_capped: Set[int] = set()
+        self.failed: Dict[int, str] = {}
+        self.refs_capped: Set[int] = set()
+        self.callers_capped: Set[int] = set()
 
     # -- IL access
     def calls(self, func) -> List:
@@ -552,11 +624,14 @@ class _Evaluator:
                 for count, instr in enumerate(mlil.instructions):
                     if count >= MAX_IL_INSTRUCTIONS:
                         log("debug", f"stopped reading the IL of {start:#x} after {MAX_IL_INSTRUCTIONS} instructions")
+                        self.il_capped.add(start)
                         break
                     if _op(instr) in _CALLS:
                         out.append(instr)
-        except Exception as exc:  # a function without IL is skipped
+        except Exception as exc:  # a function without IL is skipped (and listed)
             log("debug", f"no IL for the function at {start}: {exc}")
+            if isinstance(start, int):
+                self.failed.setdefault(start, str(exc))
         self._il[start] = (ssa_func, out)
         return out
 
@@ -835,13 +910,17 @@ class _Evaluator:
         return None
 
 
-def callers_of(bv, evaluator: _Evaluator, function: int) -> List[CallerArgs]:
-    """The calls of ``function`` (at most 64) with their arguments."""
+def callers_of(bv, evaluator: _Evaluator, function: int, cancelled: Cancelled = None) -> List[CallerArgs]:
+    """The calls of ``function`` (at most 64) with their arguments; ``cancelled`` is polled per reference.
+
+    A limit that stops the walk is recorded on ``evaluator`` (see :func:`registration_calls`)."""
     out: List[CallerArgs] = []
     seen: Set[int] = set()
     for count, ref in enumerate(bv.get_code_refs(function)):
+        _check_cancel(cancelled)
         if count >= MAX_REFS:
             log("debug", f"read the first {MAX_REFS} references to {function:#x} only")
+            evaluator.refs_capped.add(function)
             break
         func = _function(ref)
         site = _int(getattr(ref, "address", None))
@@ -850,20 +929,25 @@ def callers_of(bv, evaluator: _Evaluator, function: int) -> List[CallerArgs]:
         seen.add(site)
         args = evaluator.call_arguments(func, site, function)
         if args is not None:
-            out.append(args)
             if len(out) >= MAX_CALLERS:
+                evaluator.callers_capped.add(function)  # one more caller than the limit: the rest are left out
                 break
+            out.append(args)
     return out
 
 
 def registration_calls(bv, tables: Sequence[MethodTable], symbols: ViewSymbols, *, progress: Progress = None,
-                       cancelled: Cancelled = None, functions: Optional[Sequence[object]] = None
+                       cancelled: Cancelled = None, functions: Optional[Sequence[object]] = None,
+                       notes: Optional[List[str]] = None
                        ) -> Tuple[List[RegisterCall], Dict[int, List[CallerArgs]], List[Unresolved]]:
     """Every registration call in the candidate functions, the callers of the helpers they are in (two levels),
-    and the calls whose arguments could not be read."""
+    and the functions whose IL could not be read (listed as unresolved, without a comment at them).
+
+    Limits that leave functions, references or callers out are logged at
+    warn level and noted in ``notes``."""
     evaluator = _Evaluator(bv, symbols.wrappers)
     if functions is None:
-        functions = candidate_functions(bv, tables, symbols, cancelled=cancelled)
+        functions = candidate_functions(bv, tables, symbols, cancelled=cancelled, notes=notes)
     calls: List[RegisterCall] = []
     for index, func in enumerate(functions):
         if not index % 32:
@@ -874,8 +958,11 @@ def registration_calls(bv, tables: Sequence[MethodTable], symbols: ViewSymbols, 
             calls.extend(evaluator.registrations(func))
         except AnalysisCancelled:
             raise
-        except Exception as exc:  # one broken function must not stop the run
+        except Exception as exc:  # one broken function must not stop the run (it is listed)
             log("debug", f"the IL of {getattr(func, 'start', 0):#x} could not be read: {exc}")
+            start = getattr(func, "start", None)
+            if isinstance(start, int):
+                evaluator.failed.setdefault(start, str(exc))
     callers: Dict[int, List[CallerArgs]] = {}
     pending = {call.function for call in calls if has_param(call.clazz) or has_param(call.methods) or
                has_param(call.count)}
@@ -885,10 +972,25 @@ def registration_calls(bv, tables: Sequence[MethodTable], symbols: ViewSymbols, 
             _check_cancel(cancelled)
             if function in callers:
                 continue
-            found = callers[function] = callers_of(bv, evaluator, function)
+            found = callers[function] = callers_of(bv, evaluator, function, cancelled)
             following.update(c.function for c in found if any(has_param(a) for a in c.args))
         pending = following
-    return calls, callers, []
+    texts = []
+    if evaluator.il_capped:
+        texts.append(f"the IL of {len(evaluator.il_capped)} functions was read up to {MAX_IL_INSTRUCTIONS} "
+                     "instructions each; registration calls after that were not read")
+    if evaluator.refs_capped:
+        texts.append(f"{len(evaluator.refs_capped)} helpers have more than {MAX_REFS} references; only the first "
+                     f"{MAX_REFS} of each were read")
+    if evaluator.callers_capped:
+        texts.append(f"{len(evaluator.callers_capped)} helpers have more than {MAX_CALLERS} callers; only the first "
+                     f"{MAX_CALLERS} of each were followed")
+    if evaluator.failed:
+        texts.append(f"the IL of {len(evaluator.failed)} functions could not be read; they are listed as unresolved")
+    _limit_notes(texts, notes)
+    unresolved = [Unresolved(start, start, f"the IL of the function could not be read ({reason})", (), True)
+                  for start, reason in sorted(evaluator.failed.items())]
+    return calls, callers, unresolved
 
 
 # --------------------------------------------------------------------------- types

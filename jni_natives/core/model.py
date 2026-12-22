@@ -388,6 +388,8 @@ class NativeMap:
     exports: Tuple[ExportName, ...] = ()
     conflicts: Tuple[Tuple[int, Tuple[str, ...]], ...] = ()
     notes: Tuple[str, ...] = field(default_factory=tuple)
+    #: A limit cut the search or the registrations short: the counts are lower bounds (the notes say which).
+    truncated: bool = False
 
     @property
     def functions(self) -> Tuple[int, ...]:

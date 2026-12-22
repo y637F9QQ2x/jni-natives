@@ -380,7 +380,9 @@ def build_overlay(info: ElfInfo, blobs: Sequence[PackedBlob], view_ptr_cb: Calla
             sources.append(RelocSource(kind, 0, False, 0, 0, f"not decoded: {result}"))
             notes.append(f"{kind}: {result}; the view's values are used")
             continue
-        count, skipped, exp_addrs, exp_values, imp_addrs, imp_links, stopped = result
+        count, skipped, exp_addrs, exp_values, imp_addrs, imp_links, stopped, error = result
+        if error is not None:
+            notes.append(f"{kind}: {error}; only the first {count} relocations were decoded")
         skipped_total = sum(skipped.values())
         detail = (f"; skipped {_skip_text(skipped)}" if skipped else "") + stopped
         if not exp_addrs and not imp_addrs:
@@ -435,7 +437,8 @@ def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolut
                    delta: int, limit: int, file_ptr_cb: Callable[[int], Optional[int]], symbols: _Symbols,
                    should_cancel: Optional[Callable[[], bool]]):
     """``(count, skipped, explicit addresses, their values, implicit addresses, their link addresses, a note
-    when the walk stopped at the budget)``, or the error text when the blob cannot be decoded."""
+    when the walk stopped, the error that stopped it or None)``, or the error text when the blob cannot be
+    decoded at all.  Bad data after the first relocation keeps the relocations decoded before it."""
     ptrsize = info.ptrsize
     mask = (1 << (8 * ptrsize)) - 1
     half = (mask + 1) >> 1
@@ -527,9 +530,14 @@ def _decode_source(blob: PackedBlob, info: ElfInfo, relative: frozenset, absolut
             if stopped:
                 break
     except ParseError as exc:
-        return str(exc)
+        if not count:
+            return str(exc)
+        # keep what was decoded before the bad data (the sampling still decides whether it is used)
+        error = str(exc)
+        return (count, skipped, exp_addrs, exp_values, imp_addrs, imp_links,
+                f"; decoding stopped after {count} relocations: {error}", error)
     note = f"; read up to {budget} relocations ({BUDGET_FACTOR} per pointer slot of the image)" if stopped else ""
-    return count, skipped, exp_addrs, exp_values, imp_addrs, imp_links, note
+    return count, skipped, exp_addrs, exp_values, imp_addrs, imp_links, note, None
 
 
 def overlay_for_elf(info: ElfInfo, read_cb: Callable[[int, int], bytes], image: MemoryImage, delta: int, *,

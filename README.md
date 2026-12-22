@@ -128,7 +128,7 @@ Settings:
 | `jni_natives.typeTables` | Type method tables | true | Type each table as a `JNINativeMethod` array. |
 | `jni_natives.tagFunctions` | Tag native functions | true | Add a `JNI Native` tag to every native function. |
 | `jni_natives.showReport` | Show report | true | Show the report after Map Native Methods. |
-| `jni_natives.maxScanMiB` | Data scan limit (MiB) | 512 | Stop searching data for tables after this many MiB (1 to 4096). |
+| `jni_natives.maxScanMiB` | Data scan limit (MiB) | 512 | Stop searching data for tables after this many MiB (1 to 4096). The view itself is read up to 512 MiB (and at most four times the file size plus 1 MiB), so a larger value has no further effect. |
 
 ### Scripting
 
@@ -178,7 +178,11 @@ for method in bind.build_map(image, scan.find_tables(image, None).tables).method
   `@FastNative` and the legacy `!` signatures are handled.
 - Helper parameters are followed at most two callers up and 64 callers per
   function; at most 4096 functions are read, and the data search stops at
-  the scan limit (the report says when it did).
+  the scan limit. The report notes every limit that was reached, and its
+  counts then read "at least N". Functions whose IL cannot be read are
+  listed as unresolved registrations.
+- A relocation source with bad data after its first relocations keeps the
+  relocations decoded before it (the report says where decoding stopped).
 - Plain `DT_RELA` and `DT_REL` relocations are left to Binary Ninja's
   loader, and the plugin writes no relocations into the view. A relocation
   source is read for at most four relocations per pointer slot of the image

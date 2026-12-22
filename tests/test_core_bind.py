@@ -582,3 +582,12 @@ def test_build_map_polls_cancellation_over_exports_and_functions():
     polls = []
     bind.build_map(image, tables, exports=exports, should_cancel=lambda: polls.append(1) and False)
     assert len(polls) >= 3000 // bind.CANCEL_EXPORTS + 3500 // bind.CANCEL_FUNCTIONS
+
+
+def test_a_map_cut_short_by_a_limit_is_marked_truncated(setup, monkeypatch):
+    image, table, where, tables = setup
+    calls = [_call(UnknownArg("x"), ConstArg(table), ConstArg(3), site=i) for i in range(5)]
+    assert not bind.build_map(image, tables, calls).truncated
+    assert bind.build_map(image, tables, calls, truncated=True).truncated
+    monkeypatch.setattr(bind, "MAX_REGISTERED_ENTRIES", 7)
+    assert bind.build_map(image, tables, calls).truncated

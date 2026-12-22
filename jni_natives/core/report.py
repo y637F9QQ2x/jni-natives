@@ -129,7 +129,9 @@ def summary_rows(nmap: NativeMap) -> List[Tuple[str, str]]:
         ("Java_ exports", len(nmap.exports)),
         ("Conflicts", len(nmap.conflicts)),
     ]
-    return [(label, str(value)) for label, value in rows]
+    # a limit that cut the search short makes these counts lower bounds
+    bounded = ("Native methods", "Method tables", "Resolved registrations") if nmap.truncated else ()
+    return [(label, f"at least {value}" if label in bounded else str(value)) for label, value in rows]
 
 
 def _method_rows(nmap: NativeMap) -> List[Tuple[str, ...]]:
