@@ -167,6 +167,25 @@ def test_resolve_table_parses_tables_the_scan_did_not_keep(setup):
     assert missing is None and reason.startswith(f"no method table at {table:#x}")
 
 
+def test_resolve_table_says_when_a_parse_without_a_count_hits_the_entry_cap():
+    many = [("m", "()V", 0x10)] * (bind.MAX_CALL_ENTRIES + 4)
+    image, table, _where = table_image(many, trailing=[0])
+    found, note = bind.resolve_table(_call(UnknownArg("x"), ConstArg(table), UnknownArg("n")), {}, image)
+    assert len(found.entries) == bind.MAX_CALL_ENTRIES
+    assert note == (f"count unknown (n); at least {bind.MAX_CALL_ENTRIES} valid entries; read up to the "
+                    f"{bind.MAX_CALL_ENTRIES}-entry limit")
+    assert "used the" not in note
+    big = bind.MAX_CALL_ENTRIES + 100
+    found, note = bind.resolve_table(_call(UnknownArg("x"), ConstArg(table), ConstArg(big)), {}, image)
+    assert len(found.entries) == bind.MAX_CALL_ENTRIES
+    assert note == (f"count {big} clipped to at least {bind.MAX_CALL_ENTRIES} valid entries; read up to the "
+                    f"{bind.MAX_CALL_ENTRIES}-entry limit")
+    # a run that ends below the cap still reports its exact length
+    image, table, _where = table_image(many[:5], trailing=[0])
+    found, note = bind.resolve_table(_call(UnknownArg("x"), ConstArg(table), UnknownArg("n")), {}, image)
+    assert len(found.entries) == 5 and note == "count unknown (n); used the 5 valid entries found"
+
+
 @pytest.mark.parametrize("methods, reason", [
     (UnknownArg("computed"), "table unknown (computed)"),
     (ParamArg(2), "table is not a constant"),

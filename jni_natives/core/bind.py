@@ -180,7 +180,8 @@ def _parse(image: MemoryImage, address: int, count: Optional[int], cache: ScanCa
     key = (address, count)
     if key not in memo:
         try:
-            memo[key] = parse_table_at(image, address, count, origin="call", cache=cache)
+            memo[key] = parse_table_at(image, address, count, max_entries=MAX_CALL_ENTRIES, origin="call",
+                                       cache=cache)
         except ParseError as exc:
             memo[key] = (exc.message, exc.offset)
     found = memo[key]
@@ -231,6 +232,12 @@ def resolve_table(call: ConcreteCall, entry_index: Mapping[int, Tuple[MethodTabl
         table = _parse(image, address, None, cache, memo)
     except ParseError as exc:
         return None, f"no method table at {address:#x} ({exc.message})"
+    if len(table.entries) >= MAX_CALL_ENTRIES:
+        # the valid run may go on past the cap: say so rather than read the cap as the table's length
+        read = f"at least {len(table.entries)} valid entries; read up to the {MAX_CALL_ENTRIES}-entry limit"
+        if count is not None:
+            return MethodTable(address, table.entries[:count], "call"), f"count {count} clipped to {read}"
+        return table, f"{count_note}; {read}"
     if count is not None:
         return MethodTable(address, table.entries[:count], "call"), f"count {count} clipped to {len(table.entries)}"
     return table, f"{count_note}; used the {len(table.entries)} valid entries found"
