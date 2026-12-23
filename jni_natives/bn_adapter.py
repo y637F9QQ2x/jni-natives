@@ -146,15 +146,24 @@ def _is_arm32(bv) -> bool:
 READ_CHUNK = 16 << 20
 
 
-def _read_segment(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
+def _read_progress(progress: Progress, total: int, max_bytes: int) -> None:
+    if progress is not None:
+        progress(f"Reading the view ({total >> 20} of at most {max_bytes >> 20} MiB)")
+
+
+def _read_segment(bv, start: int, length: int, cancelled: Cancelled, progress: Progress = None, total: int = 0,
+                  max_bytes: int = 0) -> bytes:
     """``bv.read(start, length)`` in :data:`READ_CHUNK` pieces; a short piece ends the segment (as one read
-    stops at the first unreadable byte)."""
+    stops at the first unreadable byte).  ``progress`` is told before each piece after the first, with
+    ``total`` (the bytes read before this segment) plus the bytes of this segment read so far."""
     if length <= READ_CHUNK:
         return bytes(bv.read(start, length) or b"")
     parts: List[bytes] = []
     done = 0
     while done < length:
         _check_cancel(cancelled)
+        if done:
+            _read_progress(progress, total + done, max_bytes)
         size = min(READ_CHUNK, length - done)
         piece = bytes(bv.read(start + done, size) or b"")
         parts.append(piece)
@@ -201,9 +210,8 @@ def image_from_view(bv, max_bytes: Optional[int] = None, *, cancelled: Cancelled
             log("warn", f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not read")
             skipped += 1
             continue
-        if progress is not None:
-            progress(f"Reading the view ({total >> 20} of at most {max_bytes >> 20} MiB)")
-        data = _read_segment(bv, start, length, cancelled)
+        _read_progress(progress, total, max_bytes)
+        data = _read_segment(bv, start, length, cancelled, progress, total, max_bytes)
         total += len(data)
         regions.append(Region(start, data, "", readable, writable, executable))
     if skipped and notes is not None:
@@ -469,7 +477,8 @@ def _callees(bv, func, limit: Optional[int] = None, cut: Optional[Set[int]] = No
         if callee is not None:
             out.append(callee)
             if len(out) >= limit:
-                if cut is not None and index + 1 < len(unique):
+                # cut only when one more of the remaining addresses is a function (as callers_of finds one more)
+                if cut is not None and any(bv.get_function_at(a) is not None for a in unique[index + 1:]):
                     cut.add(getattr(func, "start", 0))
                 break
     return out
@@ -910,6 +919,20 @@ class _Evaluator:
         return None
 
 
+def _probe_call_arguments(evaluator: _Evaluator, func, site: int, target: int) -> Optional[CallerArgs]:
+    """:meth:`_Evaluator.call_arguments` for a caller past :data:`MAX_CALLERS`, read only to learn whether the
+    limit left a caller out: an IL failure it meets is not recorded (that caller is not followed), and the IL
+    it could not read is dropped from the cache so that a later read which is followed records it."""
+    before = set(evaluator.failed)
+    try:
+        return evaluator.call_arguments(func, site, target)
+    finally:
+        for start in set(evaluator.failed) - before:
+            del evaluator.failed[start]
+            evaluator._il.pop(start, None)
+            evaluator._by_site.pop(start, None)
+
+
 def callers_of(bv, evaluator: _Evaluator, function: int, cancelled: Cancelled = None) -> List[CallerArgs]:
     """The calls of ``function`` (at most 64) with their arguments; ``cancelled`` is polled per reference.
 
@@ -927,7 +950,10 @@ def callers_of(bv, evaluator: _Evaluator, function: int, cancelled: Cancelled = 
         if func is None or site is None or site in seen:
             continue
         seen.add(site)
-        args = evaluator.call_arguments(func, site, function)
+        if len(out) >= MAX_CALLERS:
+            args = _probe_call_arguments(evaluator, func, site, function)
+        else:
+            args = evaluator.call_arguments(func, site, function)
         if args is not None:
             if len(out) >= MAX_CALLERS:
                 evaluator.callers_capped.add(function)  # one more caller than the limit: the rest are left out

@@ -1234,6 +1234,55 @@ def test_callers_of_polls_cancellation():
     assert len(adapter.callers_of(view, evaluator, 0x100)) == 3
 
 
+def test_callees_past_the_limit_cut_only_when_one_more_is_a_function():
+    view = bn.BinaryView(b"\0" * 0x1000)
+    for start in (0x200, 0x300, 0x400):
+        view.add_fake_function(start)
+    func = view.add_fake_function(0x100)
+    func.callees = [0x200, 0x300, 0x900, 0x904]  # the addresses left are not functions
+    cut = set()
+    assert [c.start for c in adapter._callees(view, func, 2, cut)] == [0x200, 0x300]
+    assert cut == set()
+    func.callees = [0x200, 0x300, 0x900, 0x400]  # one more function is left out
+    assert [c.start for c in adapter._callees(view, func, 2, cut)] == [0x200, 0x300]
+    assert cut == {0x100}
+
+
+def test_a_caller_past_the_caller_limit_whose_il_fails_is_not_listed(monkeypatch):
+    view = _helper_with_callers(3)
+    broken = view.add_fake_function(0x900)
+    broken.mlil_error = RuntimeError("no IL")
+    view.add_code_ref(0x904, 0x100, 0x900)
+    monkeypatch.setattr(adapter, "MAX_CALLERS", 3)
+    notes = []
+    _calls_found, callers, unresolved = adapter.registration_calls(
+        view, (), adapter.ViewSymbols(), functions=[view.get_function_at(0x100)], notes=notes)
+    assert len(callers[0x100]) == 3 and unresolved == [] and notes == []
+    # the probe leaves no trace: a later read that is followed still records the failure
+    evaluator = adapter._Evaluator(view, {})
+    assert len(adapter.callers_of(view, evaluator, 0x100)) == 3 and evaluator.failed == {}
+    monkeypatch.setattr(adapter, "MAX_CALLERS", 5)
+    assert len(adapter.callers_of(view, evaluator, 0x100)) == 3
+    assert evaluator.failed == {0x900: "no IL"}
+
+
+def test_progress_is_told_before_each_piece_of_a_large_segment(monkeypatch):
+    data = bytes(range(256)) * 16
+    view = bn.BinaryView(data, start=0x1000, segments=[
+        bn.Segment(0x1000, len(data), bn.SegmentFlag.SegmentReadable)])
+    monkeypatch.setattr(adapter, "READ_CHUNK", 0x300)
+    messages = []
+    adapter.image_from_view(view, max_bytes=0x1000 << 20, progress=messages.append)
+    assert len(messages) == 6  # one before each of the 6 pieces, not one for the segment
+    assert all(m == "Reading the view (0 of at most 4096 MiB)" for m in messages)
+    monkeypatch.setattr(adapter, "READ_CHUNK", 0x80000)  # MiB counts grow with the bytes read so far
+    view = bn.BinaryView(b"\x33" * (3 << 20), start=0x1000, segments=[
+        bn.Segment(0x1000, 3 << 20, bn.SegmentFlag.SegmentReadable)])
+    messages = []
+    adapter.image_from_view(view, max_bytes=8 << 20, progress=messages.append)
+    assert [m.split("(")[1].split(" ")[0] for m in messages] == ["0", "0", "1", "1", "2", "2"]
+
+
 def test_functions_whose_il_fails_are_listed_as_weak_unresolved(monkeypatch):
     view = bn.BinaryView(b"\0" * 0x1000)
     broken = view.add_fake_function(0x100)
