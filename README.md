@@ -1,8 +1,8 @@
 # JNI Native Map
 
-Maps the Java native methods of a JNI library to the functions that
-implement them. It is aimed at Android `.so` files: it finds the
-`JNINativeMethod` tables in the data sections (also when their pointers exist
+JNI Native Map maps the Java native methods of a JNI library to the
+functions that implement them. It is aimed at Android `.so` files. It finds
+the `JNINativeMethod` tables in the data sections (also when their pointers exist
 only in Android packed or RELR relocations), resolves the `RegisterNatives`
 calls that register them and the classes they register them for, adds the
 `Java_` exports, and then names, types, comments and tags the functions.
@@ -15,80 +15,95 @@ from the `JNI Native Map` logger.
 
 ## Features
 
-- **Method tables.** Every non-code data section (every non-executable
-  segment when the view has no sections) is read in overlapping windows for
-  `{name, signature, fnPtr}` triples. The function pointer must point into
-  executable memory (on 32-bit ARM the Thumb bit selects Thumb code;
-  elsewhere an odd address is an ordinary function address); the
-  name must be a JVM method name (JVMS 4.2.2, printable, no `. ; [ / < >`)
-  and the signature a JVM method descriptor (JVMS 4.3.3, with the legacy `!`
-  fast-native prefix accepted and reported). Names and signatures are read
-  as modified UTF-8. A table is a run of entries three pointers apart. A
-  string that many slots point at is read once.
-- **Packed relocations.** In an ELF view the plugin reads the file's Android
-  packed relocations (APS2 in `DT_ANDROID_REL` and `DT_ANDROID_RELA`) and its
-  RELR relocations (`DT_RELR` and `DT_ANDROID_RELR`) from the program
-  headers and the dynamic table. With `--pack-dyn-relocs=android` on arm64
-  and x86-64 the table pointers are zero in the file and exist only in the
-  relocations; implicit-addend sources (RELR, armv7 APS2) matter when the
-  view is rebased. The values are used only to read the tables, never written
-  to the view. For each source the plugin samples up to 64 slots: when the
-  view already holds the relocated values (for example after another tool
-  applied them) the source is reported as "already applied by the view" and
-  the view's values are used. Relative relocations and absolute pointer
-  relocations against defined dynamic symbols are supported on aarch64,
-  x86-64, armv7, x86 and RISC-V.
-- **RegisterNatives calls.** The Medium Level IL (SSA form) of the functions
-  that reference a table and the functions they call, of `JNI_OnLoad` and its
-  callees (three calls deep) and of the callers of known wrappers is read for
-  calls through the JNIEnv
-  function table slot of `RegisterNatives` (215 times the pointer size:
-  `0x6B8` on 64-bit and `0x35C` on 32-bit targets, as a structure load or as
-  a load of an added offset, also through a register) and for calls of
-  `_JNIEnv::RegisterNatives`, `jniRegisterNativeMethods` and
-  `AndroidRuntime::registerNativeMethods`. The class comes from `FindClass`
-  (slot 6 or `_JNIEnv::FindClass`), through copies, `NewGlobalRef` and
-  `NewLocalRef`, and from class name pointers stored in data. A call inside a
-  helper such as `registerNativeMethods(env, className, methods, n)` is
-  resolved once per caller (class and table from the same caller), at most
-  two callers up. A count smaller than the table selects its first entries;
-  several calls may use one table. A `[className][table]` pointer pair in
-  data gives a class for a table no resolved call names, labelled as
-  inferred; when several tables lie back to back, each pair's class covers
-  the entries up to the next table a pair names (or the count stored right
-  after the pair).
-- **Exports.** `Java_` exports are decoded (`_1`, `_2`, `_3` and `_0xxxx`
-  escapes, `__` long names; on 32-bit Windows `_Java_...@N`, in Mach-O
-  `_Java_...`). An export that
-  matches a registered method gets its full prototype; a long name gives the
-  argument types and keeps the function's return type. Exports are not
-  renamed.
-- **Applying the map.** In one undo step: functions that a registration
-  binds and that still have an analysis-default name get their JNI
-  specification name (the long name when the method is overloaded);
-  prototypes such as `jstring (JNIEnv* env, jobject obj, jstring arg1)` are
-  applied (`__stdcall` on 32-bit Windows); tables are typed as
-  `JNINativeMethod[n]`; data references go from each table slot to its
-  string and function; `[jni-natives]` comments are merged at the table
-  entries, the functions and the call sites; and each function gets a
-  `JNI Native` tag. A function that several methods share is not renamed
-  and gets a prototype only when all their signatures agree. Imports, stubs
-  and external functions are listed but not changed. A call through slot
-  215 whose table argument is not a constant (a C++ virtual call looks the
-  same) is listed in the report but gets no comment.
-- **Report.** A Markdown report lists every method with its class,
-  signature, function, JNI name and where it came from, the registrations,
-  the calls that could not be resolved and why, shared or conflicting
-  functions, the tables, the relocation sources and what was applied.
-- **Types.** The JNI types already in the view (Binary Ninja's own, loaded
-  by its JNI support, or yours) are used. Only names the view lacks are
-  defined, from a minimal set of declarations written from the JNI
-  specification's type tables. When the view's `jlong` is not 8 bytes wide,
-  `int64_t` is used for `long` values and the report says so.
-- Crafted input cannot make the analysis crash or run away: every read is
-  bounds-checked, counts and sizes from the file are checked against caps
-  before use, strings and tables are decoded once per address, and all long
-  loops poll Cancel.
+### Method tables
+
+Every non-code data section (every non-executable segment when the view has
+no sections) is read in overlapping windows for `{name, signature, fnPtr}`
+triples. The function pointer must point into executable memory (on 32-bit
+ARM the Thumb bit selects Thumb code; elsewhere an odd address is an
+ordinary function address). The name must be a JVM method name (JVMS 4.2.2,
+printable, no `. ; [ / < >`) and the signature a JVM method descriptor
+(JVMS 4.3.3, with the legacy `!` fast-native prefix accepted and reported).
+Names and signatures are read as modified UTF-8. A table is a run of entries
+three pointers apart. A string that many slots point at is read once.
+
+### Packed relocations
+
+In an ELF view the plugin reads the file's Android packed relocations (APS2
+in `DT_ANDROID_REL` and `DT_ANDROID_RELA`) and its RELR relocations
+(`DT_RELR` and `DT_ANDROID_RELR`) from the program headers and the dynamic
+table. With `--pack-dyn-relocs=android` on aarch64 and x86-64 the table
+pointers are zero in the file and exist only in the relocations;
+implicit-addend sources (RELR, armv7 APS2) matter when the view is rebased.
+The values are used only to read the tables, never written to the view. For
+each source the plugin samples up to 64 slots: when the view already holds
+the relocated values (for example after another tool applied them) the
+source is reported as "already applied by the view" and the view's values
+are used. Relative relocations and absolute pointer relocations against
+defined dynamic symbols are supported on aarch64, x86-64, armv7, x86 and
+RISC-V.
+
+### `RegisterNatives` calls
+
+The plugin reads the Medium Level IL (SSA form) of the functions that
+reference a table and of the functions they call, of `JNI_OnLoad` and its
+callees (three calls deep), and of the callers of known wrappers. In that IL
+it looks for calls through the JNIEnv function table slot of
+`RegisterNatives` (215 times the pointer size: `0x6B8` on 64-bit and `0x35C`
+on 32-bit targets, as a structure load or as a load of an added offset, also
+through a register) and for calls of `_JNIEnv::RegisterNatives`,
+`jniRegisterNativeMethods` and `AndroidRuntime::registerNativeMethods`.
+
+The class comes from `FindClass` (slot 6 or `_JNIEnv::FindClass`), through
+copies, `NewGlobalRef` and `NewLocalRef`, and from class name pointers stored
+in data. A call inside a helper such as
+`registerNativeMethods(env, className, methods, n)` is resolved once per
+caller (class and table from the same caller), at most two callers up. A
+count smaller than the table selects its first entries; several calls may
+use one table. A `[className][table]` pointer pair in data gives a class for
+a table no resolved call names, labelled as inferred; when several tables
+lie back to back, each pair's class covers the entries up to the next table
+a pair names (or the count stored right after the pair).
+
+### Exports
+
+`Java_` exports are decoded (`_1`, `_2`, `_3` and `_0xxxx` escapes, `__` long
+names; on 32-bit Windows `_Java_...@N`, in Mach-O `_Java_...`). An export
+that matches a registered method gets its full prototype; a long name gives
+the argument types and keeps the function's return type. Exports are not
+renamed.
+
+### Applying the map
+
+Functions that a registration binds and that still have an analysis-default
+name get their JNI specification name (the long name when the method is
+overloaded). Prototypes such as
+`jstring (JNIEnv* env, jobject obj, jstring arg1)` are applied (`__stdcall`
+on 32-bit Windows), tables are typed as `JNINativeMethod[n]`, and data
+references go from each table slot to its string and function.
+`[jni-natives]` comments are merged at the table entries, the functions and
+the call sites, and each function gets a `JNI Native` tag.
+
+A function that several methods share is not renamed and gets a prototype
+only when all their signatures agree. Imports, stubs and external functions
+are listed but not changed. A call through slot 215 whose table argument is
+not a constant (a C++ virtual call looks the same) is listed in the report
+but gets no comment.
+
+### Report
+
+A Markdown report lists every method with its class, signature, function,
+JNI name and where it came from, the registrations, the calls that could not
+be resolved and why, shared or conflicting functions, the tables, the
+relocation sources and what was applied.
+
+### Types
+
+The JNI types already in the view (Binary Ninja's own, loaded by its JNI
+support, or yours) are used. Only names the view lacks are defined, from a
+minimal set of declarations written from the JNI specification's type
+tables. When the view's `jlong` is not 8 bytes wide, `int64_t` is used for
+`long` values and the report says so.
 
 ## Installation
 
@@ -119,7 +134,7 @@ Notes:
 - Run it after the initial analysis has finished, so that the functions and
   their IL exist.
 
-Settings:
+## Settings
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -130,7 +145,7 @@ Settings:
 | `jni_natives.showReport` | Show report | true | Show the report after Map Native Methods. |
 | `jni_natives.maxScanMiB` | Data scan limit (MiB) | 512 | Stop searching data for tables after this many MiB (1 to 4096). The view itself is read up to 512 MiB (and at most four times the file size plus 1 MiB), so a larger value has no further effect. |
 
-### Scripting
+## Scripting
 
 A run stores what it applied in the view metadata under `jni_natives.state`
 (`version` is `2`; treat anything else as absent). Each part maps a hex
@@ -184,11 +199,10 @@ for method in bind.build_map(image, scan.find_tables(image, None).tables).method
 - A relocation source with bad data after its first relocations keeps the
   relocations decoded before it (the report says where decoding stopped).
 - Plain `DT_RELA` and `DT_REL` relocations are left to Binary Ninja's
-  loader, and the plugin writes no relocations into the view. A relocation
-  source is read for at most four relocations per pointer slot of the image
-  (plus 65536), each slot is taken once, and runs of relocations that read
-  no bytes are counted without being walked; the report says when a source
-  was cut short.
+  loader. A relocation source is read for at most four relocations per
+  pointer slot of the image (plus 65536), each slot is taken once, and runs
+  of relocations that read no bytes are counted without being walked; the
+  report says when a source was cut short.
 - On armv7, `jfloat` and `jdouble` parameters follow the view's default
   calling convention, while Android passes them as integers (softfp).
 - APK and DEX files are not read.
@@ -219,6 +233,13 @@ python -m pip install pytest "coverage[toml]"
 python -m coverage run -m pytest tests/ -v
 python -m coverage report
 ```
+
+In the analysis every read is bounds-checked, counts and sizes from the file
+are checked against caps before use, strings and tables are decoded once per
+address, and long loops poll Cancel. `tests/test_core_fuzz.py` gives each
+core parser at least 2000 seeded mutated inputs (bit flips, truncation,
+appended junk, inflated length fields) and checks that a parser raises only
+`ParseError` and that the scanner and the map builder raise nothing.
 
 The test libraries in `tests/data` (see `tests/data/PROVENANCE.md`) were built
 for these tests from `tests/data/src/jni_table.c` with clang and ld.lld
