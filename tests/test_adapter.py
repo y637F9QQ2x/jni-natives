@@ -851,7 +851,8 @@ def test_default_names():
         assert not adapter.is_default_name(name)
 
 
-# --------------------------------------------------------------------------- hardening
+# ---------------------------------------------------------------------------
+# Read counts, caps, cancellation and failing API calls
 
 
 def test_candidates_look_at_each_function_and_callee_once(monkeypatch):

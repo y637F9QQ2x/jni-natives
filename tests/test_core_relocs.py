@@ -310,7 +310,7 @@ def test_reloc_values_are_tuples_of_ints():
 # --------------------------------------------------------------------------- plain tables, stretches, caps
 
 #: A CPU-time algorithmic-regression guard (time.process_time), not a benchmark: it catches the per-relocation
-#: blow-ups these tests guard against, and load from other processes does not count against it.
+#: super-linear running time these tests guard against, and load from other processes does not count against it.
 LOOSE_SECONDS = 15.0
 PERF = bool(os.environ.get("JNI_NATIVES_PERF"))  # opt-in: elapsed-time assertions only run when set
 

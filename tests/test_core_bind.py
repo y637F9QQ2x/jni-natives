@@ -345,7 +345,8 @@ def test_counts_that_do_not_fit_in_a_jint():
     assert nmap.registrations[0].count == 3 and "is not positive" in nmap.registrations[0].note
 
 
-# --------------------------------------------------------------------------- crafted inputs that used to blow up
+# ---------------------------------------------------------------------------
+# Crafted inputs with quadratic cost
 
 #: A CPU-time algorithmic-regression guard (time.process_time), not a benchmark: it catches the quadratic
 #: behaviour these tests guard against, and load from other processes does not count against it.
